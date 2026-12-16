@@ -1,0 +1,8 @@
+node_modules
+apps/web/.next
+apps/server/data/raw
+apps/server/data/db.json
+tools
+.git
+.env
+*.log

@@ -1,0 +1,25 @@
+{
+  "name": "word-fight",
+  "private": true,
+  "version": "0.1.0",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dict": "npm run dict -w @wordfight/server",
+    "dev": "concurrently -n server,web,gateway -c cyan,magenta,green \"npm run dev -w @wordfight/server\" \"npm run dev -w @wordfight/web\" \"node scripts/gateway.mjs\"",
+    "dev:server": "npm run dev -w @wordfight/server",
+    "dev:web": "npm run dev -w @wordfight/web",
+    "gateway": "node scripts/gateway.mjs",
+    "tunnel": "ssh -T -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -R 80:127.0.0.1:3000 serveo.net",
+    "tunnel:cf": "tools\\cloudflared.exe tunnel --no-autoupdate --url http://127.0.0.1:3000",
+    "build": "npm run build -w @wordfight/web",
+    "start": "concurrently -n server,web,gateway -c cyan,magenta,green \"npm run start -w @wordfight/server\" \"npm run start -w @wordfight/web\" \"node scripts/gateway.mjs\"",
+    "test": "npm test -w @wordfight/server",
+    "typecheck": "npm run typecheck -w @wordfight/server && npm run typecheck -w @wordfight/web"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.0"
+  }
+}
