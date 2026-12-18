@@ -4,11 +4,24 @@ export type Seat = 'p1' | 'p2';
 export type MatchKind = 'ranked' | 'bot' | 'private';
 export type MatchEndReason = 'score' | 'hp' | 'forfeit' | 'disconnect';
 
+export type RoundConstraint =
+  | { kind: 'starts_with'; letter: string }
+  | { kind: 'contains'; letter: string }
+  | { kind: 'forbid'; letter: string };
+
+export function formatConstraint(c: RoundConstraint): string {
+  const ch = c.letter.toUpperCase();
+  if (c.kind === 'starts_with') return `Начинается на «${ch}»`;
+  if (c.kind === 'contains') return `Содержит «${ch}»`;
+  return `Без буквы «${ch}»`;
+}
+
 export type RejectReason =
   | 'NOT_IN_DICTIONARY'
   | 'ALREADY_USED'
   | 'WRONG_LENGTH'
   | 'SUFFIX_ABUSE'
+  | 'CONSTRAINT_FAILED'
   | 'RATE_LIMITED'
   | 'SUSPICIOUS_INPUT'
   | 'ROUND_CLOSED'
@@ -19,8 +32,9 @@ export const REJECT_MESSAGES: Record<RejectReason, string> = {
   ALREADY_USED: 'Слово уже было в матче',
   WRONG_LENGTH: 'Неверная длина',
   SUFFIX_ABUSE: 'Нельзя наращивать окончание (-s/-es/-ed/-ing)',
+  CONSTRAINT_FAILED: 'Не подходит под условие раунда',
   RATE_LIMITED: 'Слишком часто',
-  SUSPICIOUS_INPUT: 'Подозрительный ввод',
+  SUSPICIOUS_INPUT: 'Подозрительный ввод (античит)',
   ROUND_CLOSED: 'Раунд завершён',
   ALREADY_SUBMITTED: 'Вы уже сдали слово',
 };
@@ -68,6 +82,7 @@ export interface RoundStartPayload {
   targetLength: number;
   durationMs: number;
   suddenDeath: boolean;
+  constraint: RoundConstraint | null;
 }
 
 export interface WordAcceptedPayload {
@@ -108,6 +123,8 @@ export interface EloChange {
   margin: number;
   multiplier: number;
   calibration: boolean;
+  /** set when anti-win-trading dampened/capped Elo vs same opponent */
+  diminishedNote?: string | null;
 }
 
 export interface MatchEndPayload {
@@ -130,6 +147,8 @@ export interface MatchEndPayload {
   elo: Partial<Record<Seat, EloChange>> | null;
   words: MatchWordEntry[];
   players: Record<Seat, PlayerInfo>;
+  /** Private match settings preserved for instant rematch */
+  settings?: MatchSettings;
 }
 
 export type MatchPhase = 'countdown' | 'round' | 'intermission' | 'finished';
@@ -157,6 +176,17 @@ export interface QueueStatusPayload {
   playersInQueue: number;
 }
 
+export interface LobbyStatsPayload {
+  online: number;
+  inMatch: number;
+  queue: Record<GameMode, number>;
+}
+
+export interface RematchStatusPayload {
+  matchId: string;
+  requestedBy: Seat[];
+}
+
 export interface Ack<T = unknown> {
   ok: boolean;
   error?: string;
@@ -164,9 +194,11 @@ export interface Ack<T = unknown> {
 }
 
 export interface ServerToClientEvents {
+  'lobby:stats': (p: LobbyStatsPayload) => void;
   'queue:status': (p: QueueStatusPayload) => void;
   'match:found': (p: MatchFoundPayload) => void;
   'match:state': (p: MatchStatePayload) => void;
+  'match:none': () => void;
   'round:start': (p: RoundStartPayload) => void;
   'opponent:typing': (p: { length: number }) => void;
   'opponent:connection': (p: { connected: boolean; graceMs: number }) => void;
@@ -174,6 +206,7 @@ export interface ServerToClientEvents {
   'word:accepted': (p: WordAcceptedPayload) => void;
   'round:result': (p: RoundResultPayload) => void;
   'match:end': (p: MatchEndPayload) => void;
+  'rematch:status': (p: RematchStatusPayload) => void;
   'room:closed': (p: { code: string; reason: string }) => void;
   'error:message': (p: { message: string }) => void;
 }
@@ -184,13 +217,14 @@ export interface ClientToServerEvents {
   'bot:start': (p: { mode: GameMode; botLevel: number }) => void;
   'room:create': (
     p: { mode: GameMode; settings: PrivateRoomSettings },
-    ack: (r: Ack<{ code: string }>) => void,
+    ack: (r: Ack<{ code: string; expiresAt: string }>) => void,
   ) => void;
   'room:join': (p: { code: string }, ack: (r: Ack) => void) => void;
   'room:leave': (p: Record<string, never>) => void;
   'match:typing': (p: { matchId: string; length: number }) => void;
   'match:submit_word': (p: { matchId: string; word: string; timings: number[] }) => void;
   'match:leave': (p: { matchId: string }) => void;
+  'match:rematch': (p: { matchId: string }, ack?: (r: Ack) => void) => void;
   'match:resync': (p: Record<string, never>) => void;
 }
 

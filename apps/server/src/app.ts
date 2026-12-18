@@ -14,6 +14,7 @@ export interface CreateServerOptions {
   corsOrigin?: boolean | string[];
   logger?: boolean | { level: string };
   matchmakingTickMs?: number;
+  authRateLimit?: number;
 }
 
 export async function createAppServer(opts: CreateServerOptions) {
@@ -26,7 +27,12 @@ export async function createAppServer(opts: CreateServerOptions) {
   );
 
   const manager = new MatchManager(io as never, opts.store, opts.dicts);
-  registerRoutes(app, { store: opts.store, manager, dicts: opts.dicts });
+  registerRoutes(app, {
+    store: opts.store,
+    manager,
+    dicts: opts.dicts,
+    authRateLimit: opts.authRateLimit,
+  });
   registerSocketHandlers(io, opts.store, manager);
   manager.startMatchmaking(opts.matchmakingTickMs);
 

@@ -1,5 +1,12 @@
 import type { GameMode } from './modes';
-import type { MatchEndReason, MatchKind, MatchWordEntry, PrivateRoomSettings, Seat } from './protocol';
+import type {
+  LobbyStatsPayload,
+  MatchEndReason,
+  MatchKind,
+  MatchWordEntry,
+  PrivateRoomSettings,
+  Seat,
+} from './protocol';
 
 /** REST DTOs shared between server and web */
 
@@ -7,6 +14,7 @@ export interface UserDto {
   id: string;
   username: string;
   createdAt: string;
+  hasPassword?: boolean;
 }
 
 export interface RatingDto {
@@ -23,7 +31,11 @@ export interface RatingDto {
 
 export interface MeDto {
   user: UserDto;
+  /** Short recovery code (WF-XXXX-XXXX) so the player can sign back in on any device */
+  recoveryCode: string;
   ratings: Record<GameMode, RatingDto>;
+  /** Active private room hosted by this user, if any */
+  hostedRoom: RoomInfoDto | null;
 }
 
 export interface AuthResponse extends MeDto {
@@ -82,6 +94,8 @@ export interface RoomInfoDto {
   code: string;
   mode: GameMode;
   host: string;
+  hostId: string;
+  expiresAt: string;
   settings: PrivateRoomSettings;
 }
 
@@ -94,6 +108,8 @@ export interface WordDefinitionDto {
   word: string;
   phonetic: string | null;
   audioUrl: string | null;
+  translationRu: string | null;
+  synonymsRu: string[];
   inCommon: boolean;
   inAllInclude: boolean;
   frequencyRank: number | null;
@@ -107,3 +123,4 @@ export interface VocabEntryDto {
   addedAt: string;
 }
 
+export type StatsDto = LobbyStatsPayload;

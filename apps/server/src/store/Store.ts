@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import {
@@ -16,12 +16,15 @@ import {
   type Seat,
   type UserDto,
   type VocabEntryDto,
+  type WordMeaningDto,
 } from '@wordfight/shared';
 
 export interface UserRecord {
   id: string;
   username: string;
   token: string;
+  recoveryCode: string;
+  passwordHash?: string;
   createdAt: string;
 }
 
@@ -62,24 +65,40 @@ export interface MatchRecord {
   words: MatchWordEntry[];
 }
 
+export interface CachedWordDefinition {
+  phonetic: string | null;
+  audioUrl: string | null;
+  translationRu: string | null;
+  synonymsRu: string[];
+  meanings: WordMeaningDto[];
+  cachedAt: string;
+}
+
 /**
  * Persistence boundary. MVP ships a JSON-file implementation; the interface mirrors the
  * PostgreSQL schema in db/schema.sql so it can be swapped for a Drizzle/Prisma repository.
  */
 export interface Store {
-  createGuest(username: string): UserRecord;
+  createGuest(username: string, password?: string): UserRecord;
   getUser(id: string): UserRecord | null;
   getUserByToken(token: string): UserRecord | null;
+  getUserByUsername(username: string): UserRecord | null;
+  getUserByRecoveryCode(code: string): UserRecord | null;
+  setPassword(userId: string, password: string): UserRecord | null;
+  verifyPassword(user: UserRecord, password: string): boolean;
   getRating(userId: string, mode: GameMode): RatingRecord;
   saveRating(r: RatingRecord): void;
   saveMatch(m: MatchRecord): void;
   matchesOf(userId: string, opts?: { mode?: GameMode; limit?: number }): MatchRecord[];
+  recentRankedMatchesBetween(u1: string, u2: string, sinceMs: number): number;
   getMatch(id: string): MatchRecord | null;
   leaderboard(mode: GameMode, limit: number): LeaderboardEntryDto[];
   topToday(mode: GameMode, limit: number): LeaderboardEntryDto[];
   getVocab(userId: string): VocabEntryDto[];
   addVocab(userId: string, entry: Omit<VocabEntryDto, 'addedAt'>): VocabEntryDto[];
   removeVocab(userId: string, word: string): VocabEntryDto[];
+  getCachedDefinition(word: string): CachedWordDefinition | null;
+  saveCachedDefinition(word: string, def: CachedWordDefinition): void;
   flush(): void;
 }
 
@@ -88,10 +107,49 @@ interface DbShape {
   ratings: Record<string, RatingRecord>;
   matches: MatchRecord[];
   vocab?: Record<string, VocabEntryDto[]>;
+  definitions?: Record<string, CachedWordDefinition>;
+}
+
+const RECOVERY_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+function makeRecoveryCode(): string {
+  const bytes = randomBytes(8);
+  let s = '';
+  for (let i = 0; i < 8; i++) {
+    s += RECOVERY_ALPHABET[bytes[i] % RECOVERY_ALPHABET.length];
+  }
+  return `WF-${s.slice(0, 4)}-${s.slice(4, 8)}`;
+}
+
+function hashPassword(password: string): string {
+  const salt = randomBytes(16).toString('hex');
+  const derived = scryptSync(password, salt, 32).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function checkPassword(password: string, stored: string): boolean {
+  const [salt, hashHex] = stored.split(':');
+  if (!salt || !hashHex) return false;
+  const derived = scryptSync(password, salt, 32);
+  const expected = Buffer.from(hashHex, 'hex');
+  if (derived.length !== expected.length) return false;
+  return timingSafeEqual(derived, expected);
+}
+
+export function normalizeRecoveryCode(raw: string): string {
+  const clean = raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const body = clean.startsWith('WF') ? clean.slice(2) : clean;
+  if (body.length !== 8) return raw.trim().toUpperCase();
+  return `WF-${body.slice(0, 4)}-${body.slice(4, 8)}`;
 }
 
 export function toUserDto(u: UserRecord): UserDto {
-  return { id: u.id, username: u.username, createdAt: u.createdAt };
+  return {
+    id: u.id,
+    username: u.username,
+    createdAt: u.createdAt,
+    hasPassword: Boolean(u.passwordHash),
+  };
 }
 
 export function toRatingDto(r: RatingRecord): RatingDto {
@@ -134,9 +192,10 @@ export function toMatchSummaryDto(m: MatchRecord, withWords = false): MatchSumma
 }
 
 export class JsonStore implements Store {
-  private db: DbShape = { users: {}, ratings: {}, matches: [] };
+  private db: DbShape = { users: {}, ratings: {}, matches: [], definitions: {} };
   private tokenIndex = new Map<string, string>();
-  private nameIndex = new Set<string>();
+  private nameIndex = new Map<string, string>();
+  private recoveryIndex = new Map<string, string>();
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
 
   /** file = null → purely in-memory (tests) */
@@ -148,10 +207,24 @@ export class JsonStore implements Store {
         console.error(`[store] could not read ${file}, starting empty`, err);
       }
     }
+    this.db.definitions ??= {};
+    let migrated = false;
     for (const u of Object.values(this.db.users)) {
+      if (!u.recoveryCode) {
+        u.recoveryCode = this.uniqueRecoveryCode();
+        migrated = true;
+      }
       this.tokenIndex.set(u.token, u.id);
-      this.nameIndex.add(u.username.toLowerCase());
+      this.nameIndex.set(u.username.toLowerCase(), u.id);
+      this.recoveryIndex.set(u.recoveryCode, u.id);
     }
+    if (migrated) this.scheduleSave();
+  }
+
+  private uniqueRecoveryCode(): string {
+    let code = makeRecoveryCode();
+    while (this.recoveryIndex.has(code)) code = makeRecoveryCode();
+    return code;
   }
 
   private scheduleSave() {
@@ -170,7 +243,7 @@ export class JsonStore implements Store {
     renameSync(tmp, this.file);
   }
 
-  createGuest(rawName: string): UserRecord {
+  createGuest(rawName: string, password?: string): UserRecord {
     const base =
       String(rawName ?? '')
         .trim()
@@ -182,11 +255,14 @@ export class JsonStore implements Store {
       id: randomUUID(),
       username,
       token: randomBytes(24).toString('hex'),
+      recoveryCode: this.uniqueRecoveryCode(),
+      ...(password ? { passwordHash: hashPassword(password) } : {}),
       createdAt: new Date().toISOString(),
     };
     this.db.users[user.id] = user;
     this.tokenIndex.set(user.token, user.id);
-    this.nameIndex.add(username.toLowerCase());
+    this.nameIndex.set(username.toLowerCase(), user.id);
+    this.recoveryIndex.set(user.recoveryCode, user.id);
     for (const mode of MODES) this.getRating(user.id, mode);
     this.scheduleSave();
     return user;
@@ -199,6 +275,30 @@ export class JsonStore implements Store {
   getUserByToken(token: string) {
     const id = this.tokenIndex.get(token);
     return id ? this.getUser(id) : null;
+  }
+
+  getUserByUsername(username: string) {
+    const id = this.nameIndex.get(username.trim().toLowerCase());
+    return id ? this.getUser(id) : null;
+  }
+
+  getUserByRecoveryCode(rawCode: string) {
+    const code = normalizeRecoveryCode(rawCode);
+    const id = this.recoveryIndex.get(code);
+    return id ? this.getUser(id) : null;
+  }
+
+  setPassword(userId: string, password: string): UserRecord | null {
+    const user = this.db.users[userId];
+    if (!user) return null;
+    user.passwordHash = hashPassword(password);
+    this.scheduleSave();
+    return user;
+  }
+
+  verifyPassword(user: UserRecord, password: string): boolean {
+    if (!user.passwordHash) return false;
+    return checkPassword(password, user.passwordHash);
   }
 
   getRating(userId: string, mode: GameMode): RatingRecord {
@@ -242,6 +342,20 @@ export class JsonStore implements Store {
       if (opts.limit && out.length >= opts.limit) break;
     }
     return out;
+  }
+
+  recentRankedMatchesBetween(u1: string, u2: string, sinceMs: number): number {
+    let count = 0;
+    for (let i = this.db.matches.length - 1; i >= 0; i--) {
+      const m = this.db.matches[i];
+      const ended = new Date(m.endedAt).getTime();
+      if (ended < sinceMs) break;
+      if (m.kind !== 'ranked') continue;
+      const samePair =
+        (m.player1Id === u1 && m.player2Id === u2) || (m.player1Id === u2 && m.player2Id === u1);
+      if (samePair) count++;
+    }
+    return count;
   }
 
   getMatch(id: string) {
@@ -326,5 +440,19 @@ export class JsonStore implements Store {
     this.db.vocab[userId] = this.db.vocab[userId].filter((v) => v.word !== word);
     this.scheduleSave();
     return this.getVocab(userId);
+  }
+
+  getCachedDefinition(word: string): CachedWordDefinition | null {
+    return this.db.definitions?.[word] ?? null;
+  }
+
+  saveCachedDefinition(word: string, def: CachedWordDefinition) {
+    this.db.definitions ??= {};
+    const keys = Object.keys(this.db.definitions);
+    if (keys.length >= 5000 && !this.db.definitions[word]) {
+      delete this.db.definitions[keys[0]];
+    }
+    this.db.definitions[word] = def;
+    this.scheduleSave();
   }
 }

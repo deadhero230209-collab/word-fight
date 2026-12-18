@@ -11,6 +11,7 @@ import {
   type MatchStatePayload,
   type MatchWordEntry,
   type PlayerInfo,
+  type RoundConstraint,
   type RoundStartPayload,
   type Seat,
   type ServerEventName,
@@ -18,7 +19,7 @@ import {
 } from '@wordfight/shared';
 import type { Dictionary } from '../dictionary/Dictionary';
 import { checkTimings, RateLimiter } from './anticheat';
-import { normalizeWord, validateWord } from './rules';
+import { normalizeWord, pickRoundConstraint, validateWord } from './rules';
 
 export type SeatIndex = 0 | 1;
 
@@ -67,6 +68,8 @@ export interface MatchOptions {
   latencyGraceMs?: number;
   /** disable keystroke heuristics (tests) */
   skipAntiCheat?: boolean;
+  /** enable random per-round letter constraints (default true) */
+  enableConstraints?: boolean;
 }
 
 const seatKey = (i: SeatIndex): Seat => (i === 0 ? 'p1' : 'p2');
@@ -83,6 +86,7 @@ export class Match {
   round = 0;
   targetLength = 0;
   suddenDeath = false;
+  constraint: RoundConstraint | null = null;
   roundDurationMs = 0;
   roundStartedAt = 0;
 
@@ -172,6 +176,7 @@ export class Match {
       targetLength: this.targetLength,
       durationMs: this.roundDurationMs,
       suddenDeath: this.suddenDeath,
+      constraint: this.constraint,
     };
   }
 
@@ -181,6 +186,10 @@ export class Match {
     const { length, suddenDeath } = this.nextLength();
     this.targetLength = length;
     this.suddenDeath = suddenDeath;
+    this.constraint =
+      this.opts.enableConstraints === false
+        ? null
+        : pickRoundConstraint(length, this.dict, this.used, this.constraint, this.random);
     this.roundDurationMs = suddenDeath ? this.settings.suddenDeathMs : this.settings.roundMs;
     this.submitted = [null, null];
     this.firstScorer = null;
@@ -199,6 +208,7 @@ export class Match {
         has: (w) => this.dict.has(w),
         used: this.used,
         ownWords: this.ownWords[i],
+        constraint: this.constraint,
       }) === null
     );
   }
@@ -228,12 +238,18 @@ export class Match {
       has: (w) => this.dict.has(w),
       used: this.used,
       ownWords: this.ownWords[i],
+      constraint: this.constraint,
     });
     if (reason) {
       this.emit(i, 'word:rejected', { reason, word });
       return;
     }
-    if (!this.opts.skipAntiCheat && !this.seats[i].info.isBot && !checkTimings(word, timings).ok) {
+    const elapsedMs = Math.max(0, Date.now() - this.roundStartedAt);
+    if (
+      !this.opts.skipAntiCheat &&
+      !this.seats[i].info.isBot &&
+      !checkTimings(word, timings, elapsedMs).ok
+    ) {
       this.emit(i, 'word:rejected', { reason: 'SUSPICIOUS_INPUT', word });
       return;
     }
@@ -243,7 +259,7 @@ export class Match {
       by: seatKey(i),
       word,
       length: word.length,
-      responseMs: Math.min(this.roundDurationMs, Date.now() - this.roundStartedAt),
+      responseMs: Math.min(this.roundDurationMs, elapsedMs),
     };
     this.used.add(word);
     this.ownWords[i].push(word);
@@ -394,6 +410,7 @@ export class Match {
         elo,
         words: summary.words,
         players: { p1: this.seats[0].info, p2: this.seats[1].info },
+        settings: this.settings,
       };
       this.emit(i, 'match:end', payload);
     }

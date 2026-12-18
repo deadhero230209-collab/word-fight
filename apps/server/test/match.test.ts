@@ -39,12 +39,13 @@ describe('Match engine', () => {
       mode: 'common',
       kind: 'private',
       dict: dicts.common,
-      settings: { ...defaultSettings('common'), ...over },
+      settings: { ...defaultSettings('common'), startLength: 1, ...over },
       seats: [p1, p2],
       resolve,
       countdownMs: 1000,
       intermissionMs: 500,
       latencyGraceMs: 0,
+      enableConstraints: false,
       random: () => 0,
     });
     match.start();
@@ -98,6 +99,7 @@ describe('Match engine', () => {
   it('rejects pasted input (no keystroke timings)', () => {
     const { match, p1 } = setup({ startLength: 6 });
     vi.advanceTimersByTime(1000);
+    vi.advanceTimersByTime(1200);
     match.submit(0, 'planet', []);
     expect(p1.last('word:rejected').reason).toBe('SUSPICIOUS_INPUT');
     match.submit(0, 'planet', human('planet'));

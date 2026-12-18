@@ -37,7 +37,7 @@ describe('HTTP + Socket.IO integration', () => {
   beforeAll(async () => {
     const dicts = createDictionaries(WORDS, WORDS);
     const store = new JsonStore(null);
-    const server = await createAppServer({ store, dicts, matchmakingTickMs: 80 });
+    const server = await createAppServer({ store, dicts, matchmakingTickMs: 80, authRateLimit: 30 });
     const addr = await server.app.listen({ port: 0, host: '127.0.0.1' });
     baseUrl = addr;
     closeServer = server.close;
@@ -112,7 +112,7 @@ describe('HTTP + Socket.IO integration', () => {
     expect(fa.kind).toBe('ranked');
 
     const roundA = await waitFor<RoundStartPayload>(sa, 'round:start', 5000);
-    expect(roundA.targetLength).toBe(1);
+    expect(roundA.targetLength).toBe(3);
 
     const endA = waitFor<MatchEndPayload>(sa, 'match:end');
     const endB = waitFor<MatchEndPayload>(sb, 'match:end');
@@ -174,9 +174,23 @@ describe('HTTP + Socket.IO integration', () => {
     expect(fg.matchId).toBe(fh.matchId);
 
     const endH = waitFor<MatchEndPayload>(sh, 'match:end');
+    const endG = waitFor<MatchEndPayload>(sg, 'match:end');
     sh.emit('match:leave', { matchId: fh.matchId });
-    const eh = await endH;
+    const [eh] = await Promise.all([endH, endG]);
     expect(eh.eloDelta).toBeNull();
+
+    // Private room instant rematch when both request it
+    const rematchH = waitFor<MatchFoundPayload>(sh, 'match:found');
+    const rematchG = waitFor<MatchFoundPayload>(sg, 'match:found');
+    sh.emit('match:rematch', { matchId: fh.matchId });
+    sg.emit('match:rematch', { matchId: fh.matchId });
+    const [rh, rg] = await Promise.all([rematchH, rematchG]);
+    expect(rh.kind).toBe('private');
+    expect(rh.matchId).toBe(rg.matchId);
+    expect(rh.matchId).not.toBe(fh.matchId);
+    const endRematch = waitFor<MatchEndPayload>(sh, 'match:end');
+    sh.emit('match:leave', { matchId: rh.matchId });
+    await endRematch;
 
     // Bot match
     const foundBot = waitFor<MatchFoundPayload>(sh, 'match:found');
@@ -189,5 +203,43 @@ describe('HTTP + Socket.IO integration', () => {
 
     sh.disconnect();
     sg.disconnect();
+  });
+
+  it('supports recovery codes, password auth, stats, and auth rate limiting', async () => {
+    const created = await registerGuest('RecoverMe');
+    expect(created.recoveryCode).toMatch(/^WF-[A-Z0-9]{4}-[A-Z0-9]{4}$/);
+
+    // Recover by code
+    const recRes = await fetch(`${baseUrl}/api/auth/recover`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ code: created.recoveryCode }),
+    });
+    expect(recRes.status).toBe(200);
+    const rec = (await recRes.json()) as AuthResponse;
+    expect(rec.user.id).toBe(created.user.id);
+
+    // Set password & login with username + password
+    const pwRes = await fetch(`${baseUrl}/api/auth/password`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${created.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ password: 'secret123' }),
+    });
+    expect(pwRes.status).toBe(200);
+
+    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username: created.user.username, password: 'secret123' }),
+    });
+    expect(loginRes.status).toBe(200);
+    const logged = (await loginRes.json()) as AuthResponse;
+    expect(logged.user.id).toBe(created.user.id);
+
+    const statsRes = await fetch(`${baseUrl}/api/stats`);
+    expect(statsRes.status).toBe(200);
+    const stats = await statsRes.json();
+    expect(stats).toHaveProperty('online');
+    expect(stats.queue).toHaveProperty('common');
   });
 });

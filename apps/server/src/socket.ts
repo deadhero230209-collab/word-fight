@@ -18,6 +18,7 @@ export function registerSocketHandlers(io: IO, store: Store, manager: MatchManag
     const userId = socket.data.userId;
     void socket.join(`user:${userId}`);
     manager.onConnected(userId);
+    socket.emit('lobby:stats', manager.getStats());
 
     const busy = () => {
       if (manager.isBusy(userId)) {
@@ -45,8 +46,8 @@ export function registerSocketHandlers(io: IO, store: Store, manager: MatchManag
       if (typeof ack !== 'function') return;
       if (!isGameMode(p?.mode)) return ack({ ok: false, error: 'Неверный режим' });
       if (manager.isBusy(userId)) return ack({ ok: false, error: 'Вы уже в матче' });
-      const code = manager.createRoom(userId, p.mode, p.settings ?? {});
-      ack({ ok: true, data: { code } });
+      const created = manager.createRoom(userId, p.mode, p.settings ?? {});
+      ack({ ok: true, data: created });
     });
 
     socket.on('room:join', (p, ack) => {
@@ -64,6 +65,12 @@ export function registerSocketHandlers(io: IO, store: Store, manager: MatchManag
     );
 
     socket.on('match:leave', (p) => manager.leaveMatch(userId, String(p?.matchId)));
+
+    socket.on('match:rematch', (p, ack) => {
+      const err = manager.requestRematch(userId, String(p?.matchId ?? ''));
+      if (typeof ack === 'function') ack(err ? { ok: false, error: err } : { ok: true });
+      else if (err) socket.emit('error:message', { message: err });
+    });
 
     socket.on('match:resync', () => manager.resync(userId));
 

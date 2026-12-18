@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import type { WordDefinitionDto } from '@wordfight/shared';
+import { pluralLettersNom, type WordDefinitionDto } from '@wordfight/shared';
 import { api } from '@/lib/api';
 import { useGameStore } from '@/store/useGameStore';
 
@@ -43,8 +43,9 @@ export function WordDefinitionCard({
       if (saved) {
         await removeVocabWord(normalized);
       } else {
-        const firstDef = data?.meanings[0]?.definitions[0]?.definition ?? null;
-        await addVocabWord(normalized, data?.phonetic ?? null, firstDef);
+        const summary =
+          data?.translationRu ?? data?.meanings[0]?.definitions[0]?.definition ?? null;
+        await addVocabWord(normalized, data?.phonetic ?? null, summary);
       }
     } finally {
       setSaving(false);
@@ -61,7 +62,7 @@ export function WordDefinitionCard({
     <div className="rounded-2xl border border-white/12 bg-[#161b26] p-5 shadow-xl animate-pop-in">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5">
             <h3 className="text-2xl font-black tracking-tight text-white">{normalized}</h3>
             {data?.phonetic && (
               <span className="font-mono text-sm text-amber-300">{data.phonetic}</span>
@@ -79,7 +80,7 @@ export function WordDefinitionCard({
           </div>
           <div className="mt-1.5 flex flex-wrap gap-1.5 text-[11px] font-semibold">
             <span className="rounded-md bg-white/8 px-2 py-0.5 text-zinc-300">
-              {normalized.length} букв
+              {pluralLettersNom(normalized.length)}
             </span>
             {data?.inCommon && (
               <span className="rounded-md bg-emerald-500/15 px-2 py-0.5 text-emerald-300">
@@ -106,13 +107,14 @@ export function WordDefinitionCard({
                   : 'border border-orange-500/40 bg-orange-500/15 text-orange-200 hover:bg-orange-500/25'
               }`}
             >
-              {saved ? '✓ В списке повторения' : '+ В список повторения'}
+              {saved ? '✓ В повторении' : '+ В словарь'}
             </button>
           )}
           {onClose && (
             <button
               type="button"
               onClick={onClose}
+              aria-label="Закрыть"
               className="rounded-lg px-2.5 py-1.5 text-xs text-zinc-400 hover:bg-white/10 hover:text-white cursor-pointer"
             >
               ✕
@@ -124,37 +126,59 @@ export function WordDefinitionCard({
       <div className="mt-4">
         {loading ? (
           <div className="space-y-2">
-            <div className="h-3 w-1/3 animate-pulse rounded bg-white/10" />
+            <div className="h-4 w-1/3 animate-pulse rounded bg-white/10" />
             <div className="h-3 w-5/6 animate-pulse rounded bg-white/8" />
           </div>
-        ) : data && data.meanings.length > 0 ? (
-          <div className="space-y-3">
-            {data.meanings.slice(0, 3).map((m, idx) => (
-              <div key={`${m.partOfSpeech}-${idx}`}>
-                <div className="text-[11px] font-bold uppercase tracking-wider text-zinc-400">
-                  {m.partOfSpeech}
-                </div>
-                <ul className="mt-1 space-y-1.5 text-sm text-zinc-200">
-                  {m.definitions.map((d, di) => (
-                    <li key={di} className="leading-snug">
-                      <span className="text-zinc-500 mr-1.5">{di + 1}.</span>
-                      {d.definition}
-                      {d.example && (
-                        <div className="mt-0.5 pl-4 text-xs italic text-zinc-400">
-                          “{d.example}”
-                        </div>
-                      )}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            ))}
-          </div>
         ) : (
-          <p className="text-sm text-zinc-400">
-            Определение недоступно (редкая словоформа или нет доступа к словарю). Вы всё равно
-            можете сохранить слово в личный список повторения.
-          </p>
+          <div className="space-y-4">
+            {/* Russian translation */}
+            {data?.translationRu && (
+              <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/10 px-4 py-3">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-300">
+                  Перевод
+                </div>
+                <div className="mt-0.5 text-base font-black text-white">
+                  {data.translationRu}
+                </div>
+                {data.synonymsRu.length > 0 && (
+                  <div className="mt-1 text-xs text-emerald-100/80">
+                    Также: {data.synonymsRu.join(', ')}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* English definitions + examples */}
+            {data && data.meanings.length > 0 ? (
+              <div className="space-y-3">
+                {data.meanings.slice(0, 3).map((m, idx) => (
+                  <div key={`${m.partOfSpeech}-${idx}`}>
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-zinc-400">
+                      {m.partOfSpeech}
+                    </div>
+                    <ul className="mt-1 space-y-1.5 text-sm text-zinc-200">
+                      {m.definitions.map((d, di) => (
+                        <li key={di} className="leading-snug">
+                          <span className="mr-1.5 text-zinc-500">{di + 1}.</span>
+                          {d.definition}
+                          {d.example && (
+                            <div className="mt-0.5 pl-4 text-xs italic text-zinc-400">
+                              “{d.example}”
+                            </div>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ))}
+              </div>
+            ) : !data?.translationRu ? (
+              <p className="text-sm text-zinc-400">
+                Статья для этой редкой словоформы пока недоступна. Вы всё равно можете сохранить
+                слово в личный список повторения.
+              </p>
+            ) : null}
+          </div>
         )}
       </div>
     </div>

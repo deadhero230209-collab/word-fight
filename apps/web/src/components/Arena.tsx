@@ -2,7 +2,10 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  formatConstraint,
   MODE_CONFIG,
+  pluralLettersGen,
+  pluralLettersNom,
   REJECT_MESSAGES,
   type PlayerInfo,
   type Seat,
@@ -55,7 +58,7 @@ function PlayerCard({
   const right = align === 'right';
   return (
     <div
-      className={`flex items-center gap-3 rounded-2xl border p-3.5 transition-all ${
+      className={`flex items-center gap-2.5 sm:gap-3 rounded-2xl border p-3 sm:p-3.5 transition-all ${
         submitted
           ? 'border-emerald-500/45 bg-emerald-500/[0.08]'
           : isYou
@@ -63,24 +66,23 @@ function PlayerCard({
             : 'border-white/10 bg-[#12161f]'
       } ${right ? 'flex-row-reverse text-right' : ''}`}
     >
-      <div className="relative">
+      {/* Clean side-by-side avatar & level badge (never overlapping initials on narrow screens) */}
+      <div className="flex items-center gap-1.5 shrink-0">
         <PlayerAvatar username={player.username} isBot={player.isBot} size="md" />
-        <div className={`absolute -bottom-1.5 ${right ? '-left-1.5' : '-right-1.5'}`}>
-          <LevelBadge elo={player.elo} size="sm" showProgress={false} />
-        </div>
+        <LevelBadge elo={player.elo} size="sm" showProgress={false} />
       </div>
 
       <div className="min-w-0 flex-1">
-        <div className={`flex items-center gap-2 ${right ? 'justify-end' : ''}`}>
+        <div className={`flex items-center gap-1.5 ${right ? 'justify-end' : ''}`}>
           <span className="truncate text-sm font-extrabold text-white">{player.username}</span>
           {isYou && (
-            <span className="rounded bg-orange-500/20 px-1.5 py-0.5 text-[10px] font-black uppercase text-orange-300">
+            <span className="shrink-0 rounded bg-orange-500/20 px-1.5 py-0.5 text-[10px] font-black uppercase text-orange-300">
               ВЫ
             </span>
           )}
           {player.isBot && (
-            <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-black uppercase text-sky-300">
-              LVL {player.botLevel}
+            <span className="shrink-0 rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-black uppercase text-sky-300">
+              УР. {player.botLevel}
             </span>
           )}
         </div>
@@ -95,8 +97,8 @@ function PlayerCard({
         </div>
       </div>
 
-      <div className="shrink-0 px-2 text-center">
-        <div className="text-3xl font-black leading-none tabular-nums text-white">{score}</div>
+      <div className="shrink-0 px-1.5 sm:px-2 text-center">
+        <div className="text-2xl sm:text-3xl font-black leading-none tabular-nums text-white">{score}</div>
         <div className="mt-0.5 text-[10px] font-bold uppercase tracking-wider text-zinc-500">
           / {targetScore}
         </div>
@@ -131,17 +133,33 @@ export function Arena({ match }: { match: ActiveMatchState }) {
   const oppHp = oppSeat === 'p1' ? match.hpP1 : match.hpP2;
 
   const targetLen = round?.targetLength ?? found.settings.startLength;
+  const constraint = round?.constraint ?? null;
+  const inputEditable = phase === 'round' && !mySubmitted;
 
-  // Reset input + anti-cheat timings on every new round
+  // Guaranteed autofocus on every round start + reset timings
   useEffect(() => {
     setValue('');
     timingsRef.current = [];
     lastKeyTsRef.current = null;
     lastTickSecRef.current = null;
-    if (phase === 'round') {
-      requestAnimationFrame(() => inputRef.current?.focus());
-    }
-  }, [round?.round, phase]);
+  }, [round?.round]);
+
+  useEffect(() => {
+    if (!inputEditable) return;
+    const focusNow = () => {
+      const el = inputRef.current;
+      if (el && document.activeElement !== el) {
+        el.focus({ preventScroll: true });
+      }
+    };
+    focusNow();
+    const raf = requestAnimationFrame(focusNow);
+    const t = setTimeout(focusNow, 65);
+    return () => {
+      cancelAnimationFrame(raf);
+      clearTimeout(t);
+    };
+  }, [round?.round, phase, mySubmitted, inputEditable]);
 
   // Smooth 60fps clock during countdown and active round
   useEffect(() => {
@@ -155,7 +173,6 @@ export function Arena({ match }: { match: ActiveMatchState }) {
     return () => cancelAnimationFrame(raf);
   }, [phase]);
 
-  // Remaining time computation
   const remainingMs = useMemo(() => {
     if (phase === 'countdown') return Math.max(0, match.countdownEndsAt - now);
     if (phase === 'round' && round) {
@@ -169,7 +186,6 @@ export function Arena({ match }: { match: ActiveMatchState }) {
     return Math.min(1, Math.max(0, remainingMs / Math.max(1, round.durationMs)));
   }, [phase, round, remainingMs]);
 
-  // Audio ticks on last 3 seconds of round if player hasn't submitted yet
   useEffect(() => {
     if (phase !== 'round' || mySubmitted) return;
     const sec = Math.ceil(remainingMs / 1000);
@@ -179,18 +195,21 @@ export function Arena({ match }: { match: ActiveMatchState }) {
     }
   }, [phase, mySubmitted, remainingMs]);
 
-  // Global keyboard shortcut: typing anywhere focuses input automatically
+  // Typing anywhere on desktop automatically focuses input
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (phase !== 'round' || mySubmitted) return;
+      if (!inputEditable) return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
-      if (document.activeElement !== inputRef.current && (/^[a-zA-Z]$/.test(e.key) || e.key === 'Backspace')) {
-        inputRef.current?.focus();
+      if (
+        document.activeElement !== inputRef.current &&
+        (/^[a-zA-Z]$/.test(e.key) || e.key === 'Backspace')
+      ) {
+        inputRef.current?.focus({ preventScroll: true });
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [phase, mySubmitted]);
+  }, [inputEditable]);
 
   const flagPaste = useCallback(() => {
     sfx.reject();
@@ -199,10 +218,9 @@ export function Arena({ match }: { match: ActiveMatchState }) {
   }, []);
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (phase !== 'round' || mySubmitted) return;
+    if (!inputEditable) return;
     const cleaned = e.target.value.toLowerCase().replace(/[^a-z]/g, '').slice(0, targetLen);
     const added = cleaned.length - value.length;
-    // Block multi-character paste/autofill while allowing 2-char mobile IME commits
     if (added >= 3) {
       flagPaste();
       return;
@@ -214,7 +232,10 @@ export function Arena({ match }: { match: ActiveMatchState }) {
         if (added === 1) {
           timingsRef.current.push(dt);
         } else {
-          timingsRef.current.push(Math.max(35, Math.round(dt * 0.45)), Math.max(35, Math.round(dt * 0.55)));
+          timingsRef.current.push(
+            Math.max(35, Math.round(dt * 0.45)),
+            Math.max(35, Math.round(dt * 0.55)),
+          );
         }
       } else if (added === 2) {
         timingsRef.current.push(85);
@@ -231,12 +252,11 @@ export function Arena({ match }: { match: ActiveMatchState }) {
 
   const handleSubmit = (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (phase !== 'round' || mySubmitted) return;
+    if (!inputEditable) return;
     if (!value.trim()) return;
     submitWord(value, [...timingsRef.current]);
   };
 
-  // Visual states
   const myAcceptedThisRound =
     match.lastAccept && match.lastAccept.payload.by === mySeat && mySubmitted
       ? match.lastAccept.payload
@@ -251,14 +271,13 @@ export function Arena({ match }: { match: ActiveMatchState }) {
         ? '#ff5500'
         : '#10b981';
 
-  // Tile sizing scales gracefully for long words (up to 24 letters)
   const tileClass =
     targetLen <= 8
-      ? 'h-14 w-12 sm:h-16 sm:w-14 text-2xl sm:text-3xl'
+      ? 'h-13 w-11 sm:h-16 sm:w-14 text-2xl sm:text-3xl'
       : targetLen <= 12
-        ? 'h-12 w-10 sm:h-14 sm:w-11 text-xl sm:text-2xl'
+        ? 'h-11 w-9 sm:h-14 sm:w-11 text-xl sm:text-2xl'
         : targetLen <= 16
-          ? 'h-11 w-8 sm:h-12 sm:w-9 text-lg sm:text-xl'
+          ? 'h-10 w-7 sm:h-12 sm:w-9 text-base sm:text-xl'
           : 'h-9 w-6 sm:h-11 sm:w-7 text-sm sm:text-lg';
 
   const ringRadius = 42;
@@ -269,9 +288,9 @@ export function Arena({ match }: { match: ActiveMatchState }) {
   const recentWords = useMemo(() => [...match.words].reverse(), [match.words]);
 
   return (
-    <div className="mx-auto max-w-4xl space-y-5 animate-pop-in">
+    <div className="mx-auto max-w-4xl space-y-4 sm:space-y-5 animate-pop-in">
       {/* Top HUD */}
-      <div className="grid grid-cols-1 gap-3 md:grid-cols-[1fr_auto_1fr] md:items-center">
+      <div className="grid grid-cols-1 gap-2.5 md:grid-cols-[1fr_auto_1fr] md:items-center">
         <PlayerCard
           player={found.you}
           score={myScore}
@@ -283,13 +302,13 @@ export function Arena({ match }: { match: ActiveMatchState }) {
           align="left"
         />
 
-        <div className="flex flex-row md:flex-col items-center justify-between md:justify-center gap-2 rounded-2xl border border-white/8 bg-[#12161f]/80 px-4 py-2.5 text-center">
+        <div className="flex flex-row md:flex-col items-center justify-between md:justify-center gap-2 rounded-2xl border border-white/8 bg-[#12161f]/80 px-4 py-2 text-center">
           <div className="flex items-center gap-2 md:flex-col md:gap-0.5">
             <span className="text-[11px] font-black uppercase tracking-widest text-[#ff5500]">
               {MODE_CONFIG[found.mode].label}
             </span>
             <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-              {found.kind === 'ranked' ? 'Ranked 1v1' : found.kind === 'bot' ? 'Train vs Bot' : 'Private'}
+              {found.kind === 'ranked' ? 'Рейтинг 1v1' : found.kind === 'bot' ? 'Тренировка' : 'Приватный'}
               {round ? ` · R${round.round}` : ''}
             </span>
           </div>
@@ -336,7 +355,7 @@ export function Arena({ match }: { match: ActiveMatchState }) {
       </div>
 
       {/* Center Stage */}
-      <div className="relative overflow-hidden rounded-3xl border border-white/10 bg-[#12161f] p-6 sm:p-8 shadow-2xl shadow-black/50">
+      <div className="relative overflow-hidden rounded-3xl border border-white/10 bg-[#12161f] p-5 sm:p-8 shadow-2xl shadow-black/50">
         {/* Top linear progress bar */}
         <div className="absolute inset-x-0 top-0 h-1.5 bg-white/5">
           <div
@@ -350,7 +369,7 @@ export function Arena({ match }: { match: ActiveMatchState }) {
         </div>
 
         {phase === 'countdown' ? (
-          <div className="flex flex-col items-center justify-center py-14 text-center">
+          <div className="flex flex-col items-center justify-center py-12 text-center">
             <div className="text-xs font-black uppercase tracking-[0.25em] text-zinc-400">
               Матч начинается
             </div>
@@ -359,24 +378,23 @@ export function Arena({ match }: { match: ActiveMatchState }) {
             </div>
             <p className="mt-5 text-sm text-zinc-400">
               Старт с{' '}
-              <span className="font-bold text-white">{found.settings.startLength} букв</span> · до{' '}
+              <span className="font-bold text-white">{pluralLettersGen(found.settings.startLength)}</span> · до{' '}
               <span className="font-bold text-white">{found.settings.targetScore} очков</span> или{' '}
               <span className="font-bold text-white">{found.settings.hp} HP</span>
             </p>
           </div>
         ) : (
           <div className="flex flex-col items-center">
-            {/* Sudden Death banner */}
             {round?.suddenDeath && (
               <div className="mb-4 inline-flex items-center gap-2 rounded-full border border-orange-500/40 bg-orange-500/15 px-4 py-1 text-xs font-black uppercase tracking-widest text-orange-300 animate-pulse">
-                ⚡ SUDDEN DEATH · 8 СЕКУНД · СЛУЧАЙНАЯ ДЛИНА
+                ⚡ SUDDEN DEATH · 8 СЕК · СЛУЧАЙНАЯ ДЛИНА
               </div>
             )}
 
-            {/* Circular Timer + Target Length */}
-            <div className="flex flex-col sm:flex-row items-center gap-6">
-              <div className="relative flex h-24 w-24 items-center justify-center">
-                <svg width="96" height="96" viewBox="0 0 96 96" className="-rotate-90">
+            {/* Circular Timer + Target Length + Round Constraint */}
+            <div className="flex flex-col sm:flex-row items-center gap-4 sm:gap-6">
+              <div className="relative flex h-22 w-22 sm:h-24 sm:w-24 items-center justify-center shrink-0">
+                <svg width="96" height="96" viewBox="0 0 96 96" className="-rotate-90 h-full w-full">
                   <circle
                     cx="48"
                     cy="48"
@@ -400,7 +418,7 @@ export function Arena({ match }: { match: ActiveMatchState }) {
                 </svg>
                 <div className="absolute text-center">
                   <div
-                    className={`text-2xl font-black tabular-nums ${
+                    className={`text-xl sm:text-2xl font-black tabular-nums ${
                       urgent ? 'text-rose-400' : 'text-white'
                     }`}
                   >
@@ -416,26 +434,35 @@ export function Arena({ match }: { match: ActiveMatchState }) {
                 <div className="text-xs font-bold uppercase tracking-[0.2em] text-zinc-400">
                   Раунд {round?.round ?? 1} · Целевая длина
                 </div>
-                <div className="mt-1 text-4xl sm:text-5xl font-black tracking-tight text-white">
-                  {targetLen}{' '}
-                  <span className="text-[#ff5500]">
-                    {targetLen === 1 ? 'LETTER' : 'LETTERS'}
-                  </span>
+                <div className="mt-1 text-3xl sm:text-5xl font-black tracking-tight uppercase text-white">
+                  {pluralLettersNom(targetLen)}
                 </div>
-                {targetLen === 1 && (
-                  <div className="mt-1 text-xs text-zinc-400">
-                    Разминочный спринт: введите <code className="rounded bg-white/10 px-1.5 py-0.5 text-white">a</code> или{' '}
-                    <code className="rounded bg-white/10 px-1.5 py-0.5 text-white">i</code> быстрее соперника!
+
+                {/* Round Constraint Pill (breaks memorized word chains) */}
+                {constraint && (
+                  <div className="mt-2.5 flex justify-center sm:justify-start">
+                    <span
+                      className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1 text-xs sm:text-sm font-black tracking-wide ${
+                        constraint.kind === 'forbid'
+                          ? 'border-rose-500/40 bg-rose-500/15 text-rose-200'
+                          : constraint.kind === 'starts_with'
+                            ? 'border-amber-400/45 bg-amber-400/15 text-amber-200'
+                            : 'border-sky-400/45 bg-sky-500/15 text-sky-200'
+                      }`}
+                    >
+                      <span>{constraint.kind === 'forbid' ? '🚫' : '🎯'}</span>
+                      <span>{formatConstraint(constraint)}</span>
+                    </span>
                   </div>
                 )}
               </div>
             </div>
 
-            {/* Letter Tiles + Form */}
-            <form onSubmit={handleSubmit} className="mt-8 w-full flex flex-col items-center">
+            {/* Letter Tiles + Persistent Input (readOnly during intermission preserves focus & mobile keyboard!) */}
+            <form onSubmit={handleSubmit} className="mt-6 sm:mt-8 w-full flex flex-col items-center">
               <div
                 key={match.lastReject?.id ?? match.lastAccept?.id ?? round?.round ?? 0}
-                onClick={() => inputRef.current?.focus()}
+                onClick={() => inputRef.current?.focus({ preventScroll: true })}
                 className={`flex flex-wrap items-center justify-center gap-1.5 sm:gap-2 cursor-text select-none ${
                   match.lastReject && !mySubmitted ? 'animate-shake' : ''
                 } ${myAcceptedThisRound ? 'animate-flash-accept' : ''}`}
@@ -444,8 +471,15 @@ export function Arena({ match }: { match: ActiveMatchState }) {
                   const char = myAcceptedThisRound
                     ? myAcceptedThisRound.word[i]
                     : value[i] ?? '';
-                  const isActive = !mySubmitted && phase === 'round' && i === value.length;
+                  const isActive = inputEditable && i === value.length;
                   const isFilled = Boolean(char);
+                  const ghostStart =
+                    !isFilled &&
+                    i === 0 &&
+                    constraint?.kind === 'starts_with' &&
+                    phase === 'round'
+                      ? constraint.letter
+                      : '';
 
                   let boxStyle = 'border-white/12 bg-[#0b0d12] text-zinc-500';
                   if (myAcceptedThisRound) {
@@ -465,13 +499,12 @@ export function Arena({ match }: { match: ActiveMatchState }) {
                       key={i}
                       className={`${tileClass} flex items-center justify-center rounded-xl border-2 font-black uppercase transition-colors ${boxStyle}`}
                     >
-                      {char}
+                      {char || (ghostStart ? <span className="text-amber-400/35">{ghostStart}</span> : '')}
                     </div>
                   );
                 })}
               </div>
 
-              {/* Real input for keyboard + mobile virtual keyboard; paste/drop blocked */}
               <div className="mt-5 flex w-full max-w-md items-center gap-2">
                 <input
                   ref={inputRef}
@@ -480,9 +513,9 @@ export function Arena({ match }: { match: ActiveMatchState }) {
                   enterKeyHint="send"
                   autoComplete="off"
                   autoCorrect="off"
-                  autoCapitalize="none"
+                  autoCapitalize="off"
                   spellCheck={false}
-                  disabled={phase !== 'round' || mySubmitted}
+                  readOnly={!inputEditable}
                   value={value}
                   onChange={handleChange}
                   onPaste={(e) => {
@@ -507,21 +540,23 @@ export function Arena({ match }: { match: ActiveMatchState }) {
                     mySubmitted
                       ? 'Слово принято — ждём соперника...'
                       : phase === 'round'
-                        ? `Введите английское слово (${targetLen}) и нажмите Enter`
-                        : 'Следующий раунд...'
+                        ? `Английское слово (${pluralLettersNom(targetLen)}) и Enter`
+                        : 'Готовим следующий раунд...'
                   }
-                  className="w-full rounded-xl border border-white/12 bg-[#0b0d12] px-4 py-3 text-center font-mono text-base font-bold tracking-widest uppercase text-white placeholder:font-sans placeholder:normal-case placeholder:tracking-normal placeholder:text-zinc-600 focus:border-[#ff5500] focus:outline-none disabled:opacity-50"
+                  className={`w-full rounded-xl border border-white/12 bg-[#0b0d12] px-4 py-3 text-center font-mono text-base font-bold tracking-widest uppercase text-white placeholder:font-sans placeholder:normal-case placeholder:tracking-normal placeholder:text-zinc-500 focus:border-[#ff5500] focus:outline-none ${
+                    !inputEditable ? 'opacity-55' : ''
+                  }`}
                 />
                 <button
                   type="submit"
-                  disabled={phase !== 'round' || mySubmitted || value.length !== targetLen}
+                  disabled={!inputEditable || value.length !== targetLen}
                   className="shrink-0 rounded-xl bg-[#ff5500] px-5 py-3 text-sm font-black uppercase tracking-wider text-white shadow-lg shadow-orange-600/25 hover:brightness-110 disabled:opacity-35 disabled:cursor-not-allowed transition-all cursor-pointer"
                 >
                   ↵
                 </button>
               </div>
 
-              {/* Feedback slot (fixed height to prevent layout jump) */}
+              {/* Feedback slot */}
               <div className="mt-3 flex min-h-8 items-center justify-center text-center">
                 {pasteNotice ? (
                   <span className="rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1 text-xs font-bold text-rose-300">
@@ -529,7 +564,10 @@ export function Arena({ match }: { match: ActiveMatchState }) {
                   </span>
                 ) : match.lastReject && !mySubmitted ? (
                   <span className="rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1 text-xs font-bold text-rose-300">
-                    ✕ {REJECT_MESSAGES[match.lastReject.reason]}
+                    ✕{' '}
+                    {match.lastReject.reason === 'CONSTRAINT_FAILED' && constraint
+                      ? `Условие раунда: ${formatConstraint(constraint)}`
+                      : REJECT_MESSAGES[match.lastReject.reason]}
                     {match.lastReject.word ? ` («${match.lastReject.word}»)` : ''}
                   </span>
                 ) : myAcceptedThisRound ? (
@@ -566,7 +604,7 @@ export function Arena({ match }: { match: ActiveMatchState }) {
                   </div>
                 ) : (
                   <span className="text-xs text-zinc-500">
-                    Нельзя повторять слова матча и наращивать окончания (-s / -es / -ed / -ing)
+                    Без повторов и наращивания окончаний (-s / -es / -ed / -ing)
                   </span>
                 )}
               </div>
@@ -575,7 +613,7 @@ export function Arena({ match }: { match: ActiveMatchState }) {
         )}
       </div>
 
-      {/* Bottom Zone: Opponent typing + Used words feed */}
+      {/* Bottom Zone */}
       <div className="grid grid-cols-1 gap-4 md:grid-cols-[280px_1fr]">
         <div className="rounded-2xl border border-white/8 bg-[#12161f] p-4">
           <div className="text-[11px] font-bold uppercase tracking-wider text-zinc-500">

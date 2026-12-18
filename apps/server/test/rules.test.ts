@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { baseForms, isSuffixAbuse, validateWord } from '../src/game/rules';
+import { baseForms, isSuffixAbuse, matchesConstraint, pickRoundConstraint, validateWord } from '../src/game/rules';
 import { checkTimings, RateLimiter } from '../src/game/anticheat';
+import { createDictionaries } from '../src/dictionary/Dictionary';
 
 const words = new Set([
   'a', 'i', 'at', 'go', 'be', 'bed', 'she', 'shed', 'play', 'plays', 'played', 'playing', 'make', 'making',
@@ -71,18 +72,44 @@ describe('validateWord', () => {
     expect(validateWord('a', ctx({ targetLength: 1 }))).toBeNull();
     expect(validateWord('I', ctx({ targetLength: 1 }))).toBeNull();
   });
+  it('enforces round constraints (starts_with, contains, forbid)', () => {
+    expect(matchesConstraint('planet', { kind: 'starts_with', letter: 'p' })).toBe(true);
+    expect(matchesConstraint('planet', { kind: 'starts_with', letter: 'm' })).toBe(false);
+    expect(matchesConstraint('planet', { kind: 'contains', letter: 'n' })).toBe(true);
+    expect(matchesConstraint('planet', { kind: 'forbid', letter: 'e' })).toBe(false);
+    expect(matchesConstraint('play', { kind: 'forbid', letter: 'e' })).toBe(true);
+    expect(
+      validateWord('play', ctx({ constraint: { kind: 'starts_with', letter: 'm' } })),
+    ).toBe('CONSTRAINT_FAILED');
+    expect(
+      validateWord('play', ctx({ constraint: { kind: 'starts_with', letter: 'p' } })),
+    ).toBeNull();
+  });
+  it('pickRoundConstraint verifies enough valid words exist', () => {
+    const many = [
+      'cat', 'car', 'cap', 'can', 'cab', 'cow', 'cup', 'cut', 'cog', 'cod', 'cot', 'cub',
+      'dog', 'dot', 'den', 'dim', 'dip', 'dug', 'man', 'map', 'mat', 'men', 'met', 'mix',
+    ];
+    const d = createDictionaries(many, many);
+    let seed = 7;
+    const rng = () => ((seed = (seed * 1664525 + 1013904223) % 4294967296) / 4294967296);
+    const c = pickRoundConstraint(3, d.common, new Set(), null, rng);
+    expect(c).not.toBeNull();
+    expect(pickRoundConstraint(2, d.common, new Set())).toBeNull();
+  });
 });
 
 describe('anticheat', () => {
   it('accepts human-like timings', () => {
-    expect(checkTimings('planet', [120, 95, 110, 88, 102]).ok).toBe(true);
+    expect(checkTimings('planet', [120, 95, 110, 88, 102], 950).ok).toBe(true);
   });
   it('rejects pasted words (too few keystrokes)', () => {
     expect(checkTimings('planet', []).ok).toBe(false);
     expect(checkTimings('planet', undefined).ok).toBe(false);
   });
-  it('rejects inhuman speed', () => {
+  it('rejects inhuman speed and total response time', () => {
     expect(checkTimings('planet', [5, 6, 5, 7, 5]).ok).toBe(false);
+    expect(checkTimings('management', [90, 110, 80, 120, 95, 105, 88, 115, 92], 150).ok).toBe(false);
   });
   it('rejects perfectly even intervals', () => {
     expect(checkTimings('planets', [100, 100, 101, 100, 100, 100]).ok).toBe(false);

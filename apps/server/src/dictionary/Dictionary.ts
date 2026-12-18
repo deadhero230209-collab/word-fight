@@ -54,6 +54,20 @@ export class Dictionary {
     return this.buckets.get(length)?.words.length ?? 0;
   }
 
+  /** Fast check whether at least `minCount` words of `length` match `accept`. */
+  hasAtLeast(length: number, minCount: number, accept: (w: string) => boolean): boolean {
+    const b = this.buckets.get(length);
+    if (!b || b.words.length < minCount) return false;
+    let count = 0;
+    for (let i = 0; i < b.words.length; i++) {
+      if (accept(b.words[i])) {
+        count++;
+        if (count >= minCount) return true;
+      }
+    }
+    return false;
+  }
+
   lengthHistogram(): Record<number, number> {
     const out: Record<number, number> = {};
     for (const [len, b] of [...this.buckets].sort((a, b) => a[0] - b[0])) out[len] = b.words.length;

@@ -1,4 +1,4 @@
-import type { RejectReason } from '@wordfight/shared';
+import type { RejectReason, RoundConstraint } from '@wordfight/shared';
 
 export interface ValidationContext {
   targetLength: number;
@@ -7,6 +7,8 @@ export interface ValidationContext {
   used: ReadonlySet<string>;
   /** words previously played by this player */
   ownWords: readonly string[];
+  /** optional round constraint (starts_with / contains / forbid) */
+  constraint?: RoundConstraint | null;
 }
 
 const MIN_BASE_LEN = 3;
@@ -19,6 +21,66 @@ const SUFFIX_EXCEPTIONS = new Set([
 
 export function normalizeWord(raw: string): string {
   return String(raw ?? '').trim().toLowerCase();
+}
+
+export function matchesConstraint(word: string, constraint: RoundConstraint | null | undefined): boolean {
+  if (!constraint) return true;
+  const ch = constraint.letter.toLowerCase();
+  switch (constraint.kind) {
+    case 'starts_with':
+      return word.startsWith(ch);
+    case 'contains':
+      return word.includes(ch);
+    case 'forbid':
+      return !word.includes(ch);
+  }
+}
+
+const START_LETTERS = 'abcdefghlmnoprstw';
+const CONTAIN_LETTERS = 'acdegilmnoprstu';
+const FORBID_LETTERS = 'eastrion';
+
+export interface ConstraintDict {
+  hasAtLeast(length: number, minCount: number, accept: (w: string) => boolean): boolean;
+}
+
+/**
+ * Picks a fair random constraint for a round so players cannot rely on a memorized
+ * fixed word list across matches. Always verifies that enough unused dictionary words
+ * satisfy the constraint.
+ */
+export function pickRoundConstraint(
+  length: number,
+  dict: ConstraintDict,
+  used: ReadonlySet<string>,
+  prev: RoundConstraint | null = null,
+  random: () => number = Math.random,
+): RoundConstraint | null {
+  if (length < 3) return null;
+  const minChoices = length >= 14 ? 4 : 12;
+
+  for (let attempt = 0; attempt < 36; attempt++) {
+    const roll = random();
+    let kind: RoundConstraint['kind'];
+    let pool: string;
+    if (roll < 0.45) {
+      kind = 'starts_with';
+      pool = START_LETTERS;
+    } else if (roll < 0.8) {
+      kind = 'contains';
+      pool = CONTAIN_LETTERS;
+    } else {
+      kind = 'forbid';
+      pool = FORBID_LETTERS;
+    }
+    const letter = pool[Math.floor(random() * pool.length)];
+    if (prev && prev.kind === kind && prev.letter === letter) continue;
+
+    const candidate: RoundConstraint = { kind, letter };
+    const ok = dict.hasAtLeast(length, minChoices, (w) => !used.has(w) && matchesConstraint(w, candidate));
+    if (ok) return candidate;
+  }
+  return null;
 }
 
 /**
@@ -81,6 +143,7 @@ export function validateWord(rawWord: string, ctx: ValidationContext): RejectRea
   const word = normalizeWord(rawWord);
   if (word.length !== ctx.targetLength) return 'WRONG_LENGTH';
   if (!/^[a-z]+$/.test(word) || !ctx.has(word)) return 'NOT_IN_DICTIONARY';
+  if (!matchesConstraint(word, ctx.constraint)) return 'CONSTRAINT_FAILED';
   if (ctx.used.has(word)) return 'ALREADY_USED';
   if (isSuffixAbuse(word, ctx.ownWords, ctx.has)) return 'SUFFIX_ABUSE';
   return null;

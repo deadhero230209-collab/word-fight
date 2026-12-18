@@ -3,6 +3,7 @@
 import { create } from 'zustand';
 import type {
   GameMode,
+  LobbyStatsPayload,
   MatchEndPayload,
   MatchFoundPayload,
   MatchPhase,
@@ -12,6 +13,7 @@ import type {
   PrivateRoomSettings,
   QueueStatusPayload,
   RejectReason,
+  RoomInfoDto,
   RoundResultPayload,
   RoundStartPayload,
   Seat,
@@ -60,20 +62,27 @@ interface GameStore {
   vocab: VocabEntryDto[];
   mode: GameMode;
   connected: boolean;
+  /** true while initial socket connect / match:resync is in flight */
+  resyncing: boolean;
   errorBanner: string | null;
 
+  lobbyStats: LobbyStatsPayload;
   queue: QueueStatusPayload;
-  hostedRoom: { code: string; mode: GameMode; settings: PrivateRoomSettings } | null;
+  hostedRoom: RoomInfoDto | null;
 
   activeMatch: ActiveMatchState | null;
   matchEnd: MatchEndPayload | null;
+  rematchRequestedBy: Seat[];
   lastPlayConfig: LastPlayConfig | null;
 
   /** monotonic counter bumped when match:found arrives so router can jump to /play */
   matchLaunchSeq: number;
 
   bootstrap: () => Promise<void>;
-  signInGuest: (username: string) => Promise<void>;
+  signInGuest: (username: string, password?: string) => Promise<void>;
+  loginUser: (username: string, password: string) => Promise<void>;
+  recoverUser: (code: string) => Promise<void>;
+  setAccountPassword: (password: string) => Promise<void>;
   signOut: () => void;
   refreshMe: () => Promise<void>;
   setMode: (mode: GameMode) => void;
@@ -87,12 +96,16 @@ interface GameStore {
   joinQueue: (mode?: GameMode) => void;
   leaveQueue: () => void;
   startBot: (botLevel: number, mode?: GameMode) => void;
-  createRoom: (mode: GameMode, settings: PrivateRoomSettings) => Promise<{ ok: boolean; code?: string; error?: string }>;
+  createRoom: (
+    mode: GameMode,
+    settings: PrivateRoomSettings,
+  ) => Promise<{ ok: boolean; code?: string; error?: string }>;
   joinRoom: (code: string) => Promise<{ ok: boolean; error?: string }>;
   leaveRoom: () => void;
   sendTyping: (length: number) => void;
   submitWord: (word: string, timings: number[]) => void;
   leaveMatch: () => void;
+  requestRematch: (matchId: string) => Promise<{ ok: boolean; error?: string }>;
   clearMatchEnd: () => void;
 }
 
@@ -104,31 +117,51 @@ const EMPTY_QUEUE: QueueStatusPayload = {
   playersInQueue: 0,
 };
 
+const EMPTY_STATS: LobbyStatsPayload = {
+  online: 0,
+  inMatch: 0,
+  queue: { common: 0, all_include: 0 },
+};
+
 let seq = 0;
 
-function bindSocket(token: string, set: (fn: (s: GameStore) => Partial<GameStore>) => void, get: () => GameStore) {
+function bindSocket(
+  token: string,
+  set: (fn: (s: GameStore) => Partial<GameStore>) => void,
+  get: () => GameStore,
+) {
   const socket = getSocket(token);
   socket.removeAllListeners();
 
+  set(() => ({ resyncing: true }));
+
   socket.on('connect', () => {
-    set(() => ({ connected: true, errorBanner: null }));
+    set(() => ({ connected: true, resyncing: true, errorBanner: null }));
     socket.emit('match:resync', {});
   });
 
   socket.on('disconnect', () => {
-    set(() => ({ connected: false }));
+    set(() => ({ connected: false, resyncing: true }));
   });
 
   socket.on('connect_error', (err) => {
     if (err.message === 'UNAUTHORIZED') {
       get().signOut();
     } else {
-      set(() => ({ connected: false }));
+      set(() => ({ connected: false, resyncing: false }));
     }
+  });
+
+  socket.on('lobby:stats', (lobbyStats) => {
+    set(() => ({ lobbyStats }));
   });
 
   socket.on('queue:status', (queue) => {
     set(() => ({ queue }));
+  });
+
+  socket.on('match:none', () => {
+    set(() => ({ resyncing: false }));
   });
 
   socket.on('match:found', (found) => {
@@ -137,6 +170,8 @@ function bindSocket(token: string, set: (fn: (s: GameStore) => Partial<GameStore
       queue: EMPTY_QUEUE,
       hostedRoom: null,
       matchEnd: null,
+      rematchRequestedBy: [],
+      resyncing: false,
       matchLaunchSeq: s.matchLaunchSeq + 1,
       lastPlayConfig:
         found.kind === 'bot'
@@ -171,7 +206,10 @@ function bindSocket(token: string, set: (fn: (s: GameStore) => Partial<GameStore
       queue: EMPTY_QUEUE,
       hostedRoom: null,
       matchEnd: null,
-      matchLaunchSeq: s.activeMatch?.found.matchId === state.found.matchId ? s.matchLaunchSeq : s.matchLaunchSeq + 1,
+      rematchRequestedBy: [],
+      resyncing: false,
+      matchLaunchSeq:
+        s.activeMatch?.found.matchId === state.found.matchId ? s.matchLaunchSeq : s.matchLaunchSeq + 1,
       activeMatch: {
         found: state.found,
         phase: state.phase,
@@ -295,20 +333,55 @@ function bindSocket(token: string, set: (fn: (s: GameStore) => Partial<GameStore
     set(() => ({
       activeMatch: null,
       matchEnd: end,
+      rematchRequestedBy: [],
+      resyncing: false,
     }));
     void get().refreshMe();
+  });
+
+  socket.on('rematch:status', ({ matchId, requestedBy }) => {
+    set((s) => {
+      if (s.matchEnd?.matchId !== matchId) return {};
+      return { rematchRequestedBy: requestedBy };
+    });
   });
 
   socket.on('room:closed', ({ reason }) => {
     set(() => ({
       hostedRoom: null,
-      errorBanner: reason === 'expired' ? 'Комната закрыта по таймауту' : null,
+      errorBanner: reason === 'expired' ? 'Комната закрыта по истечении 30 минут' : null,
     }));
   });
 
   socket.on('error:message', ({ message }) => {
     set(() => ({ errorBanner: message }));
   });
+}
+
+function applyAuth(
+  res: { token: string; user: MeDto['user']; recoveryCode: string; ratings: MeDto['ratings']; hostedRoom: RoomInfoDto | null },
+  set: (fn: (s: GameStore) => Partial<GameStore>) => void,
+  get: () => GameStore,
+) {
+  if (typeof window !== 'undefined') {
+    window.localStorage.setItem(TOKEN_KEY, res.token);
+  }
+  set(() => ({
+    token: res.token,
+    me: {
+      user: res.user,
+      recoveryCode: res.recoveryCode,
+      ratings: res.ratings,
+      hostedRoom: res.hostedRoom,
+    },
+    hostedRoom: res.hostedRoom,
+    errorBanner: null,
+  }));
+  bindSocket(res.token, set, get);
+  void api
+    .getVocab(res.token)
+    .then((vocab) => set(() => ({ vocab })))
+    .catch(() => {});
 }
 
 export const useGameStore = create<GameStore>((set, get) => ({
@@ -318,11 +391,14 @@ export const useGameStore = create<GameStore>((set, get) => ({
   vocab: [],
   mode: 'common',
   connected: false,
+  resyncing: false,
   errorBanner: null,
+  lobbyStats: EMPTY_STATS,
   queue: EMPTY_QUEUE,
   hostedRoom: null,
   activeMatch: null,
   matchEnd: null,
+  rematchRequestedBy: [],
   lastPlayConfig: null,
   matchLaunchSeq: 0,
 
@@ -332,30 +408,47 @@ export const useGameStore = create<GameStore>((set, get) => ({
     if (savedMode === 'common' || savedMode === 'all_include') {
       set({ mode: savedMode });
     }
+    void api
+      .stats()
+      .then((lobbyStats) => set({ lobbyStats }))
+      .catch(() => {});
     const token = window.localStorage.getItem(TOKEN_KEY);
     if (!token) {
-      set({ ready: true });
+      set({ ready: true, resyncing: false });
       return;
     }
     try {
       const [me, vocab] = await Promise.all([api.me(token), api.getVocab(token)]);
-      set({ token, me, vocab, ready: true });
+      set({ token, me, vocab, hostedRoom: me.hostedRoom, ready: true, resyncing: true });
       bindSocket(token, set, get);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         window.localStorage.removeItem(TOKEN_KEY);
       }
-      set({ ready: true });
+      set({ ready: true, resyncing: false });
     }
   },
 
-  signInGuest: async (username: string) => {
-    const res = await api.guestAuth(username);
-    if (typeof window !== 'undefined') {
-      window.localStorage.setItem(TOKEN_KEY, res.token);
-    }
-    set({ token: res.token, me: { user: res.user, ratings: res.ratings }, vocab: [], errorBanner: null });
-    bindSocket(res.token, set, get);
+  signInGuest: async (username: string, password?: string) => {
+    const res = await api.guestAuth(username, password);
+    applyAuth(res, set, get);
+  },
+
+  loginUser: async (username: string, password: string) => {
+    const res = await api.login(username, password);
+    applyAuth(res, set, get);
+  },
+
+  recoverUser: async (code: string) => {
+    const res = await api.recover(code);
+    applyAuth(res, set, get);
+  },
+
+  setAccountPassword: async (password: string) => {
+    const token = get().token;
+    if (!token) return;
+    const me = await api.setPassword(token, password);
+    set({ me, hostedRoom: me.hostedRoom });
   },
 
   signOut: () => {
@@ -366,10 +459,12 @@ export const useGameStore = create<GameStore>((set, get) => ({
       me: null,
       vocab: [],
       connected: false,
+      resyncing: false,
       queue: EMPTY_QUEUE,
       hostedRoom: null,
       activeMatch: null,
       matchEnd: null,
+      rematchRequestedBy: [],
     });
   },
 
@@ -378,7 +473,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
     if (!token) return;
     try {
       const [me, vocab] = await Promise.all([api.me(token), api.getVocab(token)]);
-      set({ me, vocab });
+      set({ me, vocab, hostedRoom: me.hostedRoom });
     } catch {
       // ignore transient refresh failure
     }
@@ -430,10 +525,21 @@ export const useGameStore = create<GameStore>((set, get) => ({
   createRoom: (mode, settings) =>
     new Promise((resolve) => {
       const s = getActiveSocket();
-      if (!s) return resolve({ ok: false, error: 'Нет подключения к серверу' });
+      const me = get().me;
+      if (!s || !me) return resolve({ ok: false, error: 'Нет подключения к серверу' });
       s.emit('room:create', { mode, settings }, (ack) => {
         if (ack.ok && ack.data?.code) {
-          set({ hostedRoom: { code: ack.data.code, mode, settings }, errorBanner: null });
+          set({
+            hostedRoom: {
+              code: ack.data.code,
+              mode,
+              host: me.user.username,
+              hostId: me.user.id,
+              expiresAt: ack.data.expiresAt,
+              settings,
+            },
+            errorBanner: null,
+          });
           resolve({ ok: true, code: ack.data.code });
         } else {
           resolve({ ok: false, error: ack.error ?? 'Не удалось создать комнату' });
@@ -479,5 +585,15 @@ export const useGameStore = create<GameStore>((set, get) => ({
     s.emit('match:leave', { matchId: m.found.matchId });
   },
 
-  clearMatchEnd: () => set({ matchEnd: null }),
+  requestRematch: (matchId) =>
+    new Promise((resolve) => {
+      const s = getActiveSocket();
+      if (!s) return resolve({ ok: false, error: 'Нет подключения к серверу' });
+      s.emit('match:rematch', { matchId }, (ack) => {
+        if (ack.ok) resolve({ ok: true });
+        else resolve({ ok: false, error: ack.error ?? 'Не удалось запросить реванш' });
+      });
+    }),
+
+  clearMatchEnd: () => set({ matchEnd: null, rematchRequestedBy: [] }),
 }));

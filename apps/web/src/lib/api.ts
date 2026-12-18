@@ -6,6 +6,7 @@ import type {
   MeDto,
   ProfileDto,
   RoomInfoDto,
+  StatsDto,
   VocabEntryDto,
   WordDefinitionDto,
 } from '@wordfight/shared';
@@ -58,8 +59,17 @@ export const api = {
     request<{ ok: boolean; activeMatches: number; dictionaries: { common: number; all_include: number } }>(
       '/api/health',
     ),
-  guestAuth: (username: string) =>
-    request<AuthResponse>('/api/auth/guest', { method: 'POST', body: { username } }),
+  stats: () => request<StatsDto>('/api/stats'),
+  guestAuth: (username: string, password?: string) =>
+    request<AuthResponse>('/api/auth/guest', { method: 'POST', body: { username, password } }),
+  register: (username: string, password: string) =>
+    request<AuthResponse>('/api/auth/register', { method: 'POST', body: { username, password } }),
+  login: (username: string, password: string) =>
+    request<AuthResponse>('/api/auth/login', { method: 'POST', body: { username, password } }),
+  recover: (code: string) =>
+    request<AuthResponse>('/api/auth/recover', { method: 'POST', body: { code } }),
+  setPassword: (token: string, password: string) =>
+    request<MeDto>('/api/auth/password', { method: 'POST', token, body: { password } }),
   me: (token: string) => request<MeDto>('/api/me', { token }),
   myMatches: (token: string, limit = 3) =>
     request<MatchSummaryDto[]>(`/api/me/matches?limit=${limit}`, { token }),

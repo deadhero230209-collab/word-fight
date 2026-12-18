@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { isGameMode, MODES, type GameMode, type MeDto, type ProfileDto } from '@wordfight/shared';
 import type { Dictionaries } from '../dictionary/Dictionary';
 import { lookupDefinition } from '../dictionary/define';
+import { KeyedRateLimiter } from '../game/anticheat';
 import type { MatchManager } from '../game/MatchManager';
 import { toMatchSummaryDto, toRatingDto, toUserDto, type Store, type UserRecord } from '../store/Store';
 
@@ -11,13 +12,35 @@ function bearer(req: FastifyRequest): string | null {
   return h.slice(7).trim();
 }
 
-function meDto(store: Store, user: UserRecord): MeDto {
-  const ratings = Object.fromEntries(MODES.map((m) => [m, toRatingDto(store.getRating(user.id, m))])) as MeDto['ratings'];
-  return { user: toUserDto(user), ratings };
+function clientIp(req: FastifyRequest): string {
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) return xff.split(',')[0].trim();
+  return req.ip || 'unknown';
 }
 
-export function registerRoutes(app: FastifyInstance, deps: { store: Store; manager: MatchManager; dicts: Dictionaries }) {
+function meDto(store: Store, manager: MatchManager, user: UserRecord): MeDto {
+  const ratings = Object.fromEntries(MODES.map((m) => [m, toRatingDto(store.getRating(user.id, m))])) as MeDto['ratings'];
+  return {
+    user: toUserDto(user),
+    recoveryCode: user.recoveryCode,
+    ratings,
+    hostedRoom: manager.roomOfHost(user.id),
+  };
+}
+
+export interface RouteOptions {
+  store: Store;
+  manager: MatchManager;
+  dicts: Dictionaries;
+  /** override rate limit for tests (default: 6 accounts / 10 min per IP) */
+  authRateLimit?: number;
+}
+
+export function registerRoutes(app: FastifyInstance, deps: RouteOptions) {
   const { store, manager, dicts } = deps;
+  const signupLimiter = new KeyedRateLimiter(deps.authRateLimit ?? 6, 10 * 60_000);
+  const loginLimiter = new KeyedRateLimiter(25, 10 * 60_000);
+
   const authUser = (req: FastifyRequest) => {
     const t = bearer(req);
     return t ? store.getUserByToken(t) : null;
@@ -36,18 +59,79 @@ export function registerRoutes(app: FastifyInstance, deps: { store: Store; manag
     },
   }));
 
+  app.get('/api/stats', async () => manager.getStats());
+
   app.post('/api/auth/guest', async (req, reply) => {
-    const body = (req.body ?? {}) as { username?: string };
+    if (!signupLimiter.hit(clientIp(req))) {
+      return reply.code(429).send({ error: 'Слишком много регистраций с вашего IP. Попробуйте через пару минут.' });
+    }
+    const body = (req.body ?? {}) as { username?: string; password?: string };
     const name = String(body.username ?? '').trim();
     if (name.length < 2) return reply.code(400).send({ error: 'Ник должен быть не короче 2 символов' });
-    const user = store.createGuest(name);
-    return { token: user.token, ...meDto(store, user) };
+    const password = typeof body.password === 'string' && body.password.trim() ? body.password.trim() : undefined;
+    if (password && password.length < 4) {
+      return reply.code(400).send({ error: 'Пароль должен быть не короче 4 символов' });
+    }
+    const user = store.createGuest(name, password);
+    return { token: user.token, ...meDto(store, manager, user) };
+  });
+
+  app.post('/api/auth/register', async (req, reply) => {
+    if (!signupLimiter.hit(clientIp(req))) {
+      return reply.code(429).send({ error: 'Слишком много регистраций с вашего IP. Попробуйте позже.' });
+    }
+    const body = (req.body ?? {}) as { username?: string; password?: string };
+    const name = String(body.username ?? '').trim();
+    const password = String(body.password ?? '');
+    if (name.length < 2) return reply.code(400).send({ error: 'Ник должен быть не короче 2 символов' });
+    if (password.length < 4) return reply.code(400).send({ error: 'Пароль должен быть не короче 4 символов' });
+    if (store.getUserByUsername(name)) {
+      return reply.code(409).send({ error: 'Этот ник уже занят — войдите по паролю или выберите другой' });
+    }
+    const user = store.createGuest(name, password);
+    return { token: user.token, ...meDto(store, manager, user) };
+  });
+
+  app.post('/api/auth/login', async (req, reply) => {
+    if (!loginLimiter.hit(clientIp(req))) {
+      return reply.code(429).send({ error: 'Слишком много попыток входа. Попробуйте через несколько минут.' });
+    }
+    const body = (req.body ?? {}) as { username?: string; password?: string };
+    const name = String(body.username ?? '').trim();
+    const password = String(body.password ?? '');
+    const user = store.getUserByUsername(name);
+    if (!user || !store.verifyPassword(user, password)) {
+      return reply.code(401).send({ error: 'Неверный ник или пароль' });
+    }
+    return { token: user.token, ...meDto(store, manager, user) };
+  });
+
+  app.post('/api/auth/recover', async (req, reply) => {
+    if (!loginLimiter.hit(clientIp(req))) {
+      return reply.code(429).send({ error: 'Слишком много попыток восстановления. Попробуйте позже.' });
+    }
+    const body = (req.body ?? {}) as { code?: string };
+    const code = String(body.code ?? '').trim();
+    if (!code) return reply.code(400).send({ error: 'Введите код восстановления (WF-XXXX-XXXX)' });
+    const user = store.getUserByRecoveryCode(code);
+    if (!user) return reply.code(404).send({ error: 'Аккаунт с таким кодом восстановления не найден' });
+    return { token: user.token, ...meDto(store, manager, user) };
+  });
+
+  app.post('/api/auth/password', async (req, reply) => {
+    const user = authUser(req);
+    if (!user) return reply.code(401).send({ error: 'UNAUTHORIZED' });
+    const body = (req.body ?? {}) as { password?: string };
+    const password = String(body.password ?? '');
+    if (password.length < 4) return reply.code(400).send({ error: 'Пароль должен быть не короче 4 символов' });
+    const updated = store.setPassword(user.id, password)!;
+    return meDto(store, manager, updated);
   });
 
   app.get('/api/me', async (req, reply) => {
     const user = authUser(req);
     if (!user) return reply.code(401).send({ error: 'UNAUTHORIZED' });
-    return meDto(store, user);
+    return meDto(store, manager, user);
   });
 
   app.get('/api/me/matches', async (req, reply) => {
@@ -123,7 +207,7 @@ export function registerRoutes(app: FastifyInstance, deps: { store: Store; manag
   app.get('/api/words/:word/define', async (req, reply) => {
     const word = String((req.params as { word: string }).word ?? '').trim().toLowerCase();
     if (!/^[a-z]{1,45}$/.test(word)) return reply.code(400).send({ error: 'INVALID_WORD' });
-    return lookupDefinition(word, dicts);
+    return lookupDefinition(word, dicts, store);
   });
 
   app.get('/api/me/vocab', async (req, reply) => {

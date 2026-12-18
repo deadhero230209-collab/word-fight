@@ -16,6 +16,7 @@ import { useGameStore } from '@/store/useGameStore';
 import { GuestGate } from '@/components/GuestGate';
 import { LevelBadge } from '@/components/LevelBadge';
 import { PrivateRoomModal } from '@/components/PrivateRoomModal';
+import { HowToPlayModal } from '@/components/HowToPlayModal';
 
 const BOT_DESCRIPTIONS: Record<number, { name: string; vocab: string; wpm: string }> = {
   1: { name: 'Ada Bot', vocab: 'Топ-3 000 слов', wpm: '35–40 WPM' },
@@ -30,6 +31,13 @@ const BOT_DESCRIPTIONS: Record<number, { name: string; vocab: string; wpm: strin
   10: { name: 'Johnson Bot', vocab: 'Полный словарь', wpm: '105–115 WPM' },
 };
 
+const REASON_TAG: Record<MatchSummaryDto['reason'], string> = {
+  score: 'по очкам',
+  hp: 'KO по HP',
+  forfeit: 'сдача',
+  disconnect: 'обрыв',
+};
+
 export default function LobbyPage() {
   const ready = useGameStore((s) => s.ready);
   const me = useGameStore((s) => s.me);
@@ -37,6 +45,7 @@ export default function LobbyPage() {
   const mode = useGameStore((s) => s.mode);
   const setMode = useGameStore((s) => s.setMode);
   const connected = useGameStore((s) => s.connected);
+  const lobbyStats = useGameStore((s) => s.lobbyStats);
   const queue = useGameStore((s) => s.queue);
   const activeMatch = useGameStore((s) => s.activeMatch);
   const hostedRoom = useGameStore((s) => s.hostedRoom);
@@ -46,16 +55,9 @@ export default function LobbyPage() {
 
   const [botLevel, setBotLevel] = useState(4);
   const [roomModalOpen, setRoomModalOpen] = useState(false);
+  const [rulesOpen, setRulesOpen] = useState(false);
   const [topToday, setTopToday] = useState<LeaderboardEntryDto[]>([]);
   const [recentMatches, setRecentMatches] = useState<MatchSummaryDto[]>([]);
-  const [dictStats, setDictStats] = useState<{ common: number; all_include: number } | null>(null);
-
-  useEffect(() => {
-    api
-      .health()
-      .then((h) => setDictStats(h.dictionaries))
-      .catch(() => {});
-  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -86,7 +88,7 @@ export default function LobbyPage() {
   if (!ready) {
     return (
       <div className="space-y-4 py-8">
-        <div className="h-36 animate-pulse rounded-3xl bg-white/5" />
+        <div className="h-32 animate-pulse rounded-3xl bg-white/5" />
         <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
           <div className="h-52 animate-pulse rounded-3xl bg-white/5" />
           <div className="h-52 animate-pulse rounded-3xl bg-white/5" />
@@ -100,11 +102,17 @@ export default function LobbyPage() {
     return <GuestGate />;
   }
 
+  const cfg = MODE_CONFIG[mode];
+  const rating = me.ratings[mode];
+  const levelInfo = getLevelInfo(rating.elo);
   const botMeta = BOT_DESCRIPTIONS[botLevel];
   const botTargetElo = botElo(botLevel);
+  const totalInQueue = lobbyStats.queue.common + lobbyStats.queue.all_include;
+  const waitingSec = Math.floor(queue.waitingMs / 1000);
+  const showQueueFallback = queue.inQueue && waitingSec >= 20;
 
   return (
-    <div className="space-y-6 animate-pop-in">
+    <div className="space-y-5 animate-pop-in">
       {/* Resume active match banner */}
       {activeMatch && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-emerald-500/40 bg-emerald-500/12 px-5 py-3.5">
@@ -121,123 +129,181 @@ export default function LobbyPage() {
         </div>
       )}
 
-      {/* Large Division Switcher: Common vs All-Include */}
-      <section>
-        <div className="mb-3 flex items-center justify-between">
-          <h1 className="text-xs font-black uppercase tracking-[0.2em] text-zinc-400">
-            Выберите игровой дивизион
-          </h1>
-          <span className="text-xs text-zinc-500">Раздельные очереди, рейтинги Elo и лидерборды</span>
+      {/* Active hosted room banner */}
+      {hostedRoom && !activeMatch && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-orange-500/35 bg-orange-500/12 px-5 py-3.5">
+          <div className="text-sm font-bold text-orange-100">
+            Ваша приватная комната <code className="font-mono text-white">{hostedRoom.code}</code> ждёт друга
+          </div>
+          <Link
+            href={`/room/${hostedRoom.code}`}
+            className="rounded-xl bg-[#ff5500] px-4 py-2 text-xs font-black uppercase tracking-wider text-white hover:brightness-110"
+          >
+            Открыть комнату →
+          </Link>
+        </div>
+      )}
+
+      {/* Focused Division Hero Card (clean, no RAM clutter, no 390px overflow, secondary Hardcore toggle) */}
+      <section className="rounded-3xl border border-white/10 bg-gradient-to-br from-[#ff5500]/14 via-[#141925] to-[#12161f] p-5 sm:p-6 shadow-xl">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          {/* Live Online & Queue Pill */}
+          <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-emerald-300">
+              <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
+              Онлайн: {Math.max(1, lobbyStats.online)}
+            </span>
+            <span className="rounded-full border border-white/10 bg-white/5 px-3 py-1 text-zinc-300">
+              В поиске: {totalInQueue}
+            </span>
+            {lobbyStats.inMatch > 0 && (
+              <span className="rounded-full border border-white/10 bg-white/5 px-3 py-1 text-zinc-400">
+                В матчах: {lobbyStats.inMatch}
+              </span>
+            )}
+          </div>
+
+          {/* Compact Division Switcher (keeps Common primary, All-Include 1 tap away) */}
+          <div className="flex items-center gap-2">
+            <div className="flex rounded-xl border border-white/10 bg-[#0b0d12] p-1">
+              {MODES.map((m: GameMode) => (
+                <button
+                  key={m}
+                  type="button"
+                  disabled={queue.inQueue && mode !== m}
+                  onClick={() => !queue.inQueue && setMode(m)}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-bold transition-colors cursor-pointer disabled:opacity-45 ${
+                    mode === m ? 'bg-[#ff5500] text-white' : 'text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  {m === 'common' ? 'Стандарт' : 'Хардкор'}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => setRulesOpen(true)}
+              className="rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-xs font-bold text-zinc-300 hover:bg-white/10 hover:text-white cursor-pointer"
+            >
+              Как играть?
+            </button>
+          </div>
         </div>
 
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-          {MODES.map((m: GameMode) => {
-            const cfg = MODE_CONFIG[m];
-            const r = me.ratings[m];
-            const info = getLevelInfo(r.elo);
-            const selected = mode === m;
-            const dictCount = dictStats?.[m];
-
-            return (
-              <button
-                key={m}
-                type="button"
-                onClick={() => !queue.inQueue && setMode(m)}
-                disabled={queue.inQueue && !selected}
-                className={`group relative overflow-hidden rounded-3xl border p-5 text-left transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
-                  selected
-                    ? 'border-[#ff5500] bg-gradient-to-br from-[#ff5500]/16 via-[#151a25] to-[#12161f] shadow-[0_0_32px_rgba(255,85,0,0.16)]'
-                    : 'border-white/10 bg-[#12161f] hover:border-white/20'
+        <div className="mt-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="text-2xl sm:text-3xl font-black tracking-tight text-white">
+                {cfg.label}
+              </h1>
+              <span
+                className={`rounded-md px-2 py-0.5 text-[10px] font-black uppercase tracking-wider ${
+                  mode === 'common'
+                    ? 'bg-emerald-500/15 text-emerald-300'
+                    : 'bg-orange-500/20 text-orange-300'
                 }`}
               >
-                <div className="flex items-start justify-between gap-4">
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <span className="text-2xl font-black tracking-tight text-white">
-                        {cfg.label}
-                      </span>
-                      <span
-                        className={`rounded-md px-2 py-0.5 text-[10px] font-black uppercase tracking-wider ${
-                          m === 'common'
-                            ? 'bg-emerald-500/15 text-emerald-300'
-                            : 'bg-orange-500/20 text-orange-300'
-                        }`}
-                      >
-                        {cfg.subtitle}
-                      </span>
-                      {selected && (
-                        <span className="rounded-md bg-[#ff5500] px-2 py-0.5 text-[10px] font-black uppercase text-white">
-                          Выбран
-                        </span>
-                      )}
-                    </div>
-                    <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
-                      {cfg.description}
-                      {dictCount ? ` В RAM: ${dictCount.toLocaleString('ru-RU')} слов.` : ''}
-                    </p>
-                  </div>
+                {cfg.subtitle}
+              </span>
+              {rating.calibrationLeft > 0 && (
+                <span className="rounded-md bg-sky-500/15 px-2 py-0.5 text-[11px] font-bold text-sky-300">
+                  Калибровка: {rating.calibrationLeft}
+                </span>
+              )}
+            </div>
+            <p className="mt-1.5 text-sm text-zinc-400">{cfg.description}</p>
+          </div>
 
-                  <div className="flex items-center gap-3 shrink-0">
-                    <div className="text-right">
-                      <div className="text-2xl font-black tabular-nums text-white">{r.elo}</div>
-                      <div className="text-[11px] font-semibold text-zinc-400">
-                        Lvl {info.level} · {info.title}
-                      </div>
-                    </div>
-                    <LevelBadge elo={r.elo} size="lg" />
-                  </div>
-                </div>
-
-                <div className="mt-4 flex flex-wrap items-center gap-3 border-t border-white/8 pt-3 text-xs text-zinc-400">
-                  <span>
-                    <strong className="text-white">{r.wins}</strong>W /{' '}
-                    <strong className="text-white">{r.losses}</strong>L
-                  </span>
-                  <span>Потолок: {cfg.lengthCeiling} букв → Sudden Death</span>
-                  {r.calibrationLeft > 0 && (
-                    <span className="ml-auto rounded-md bg-sky-500/15 px-2 py-0.5 text-[11px] font-bold text-sky-300">
-                      Калибровка: осталось {r.calibrationLeft}
-                    </span>
-                  )}
-                </div>
-              </button>
-            );
-          })}
+          <div className="flex items-center justify-between sm:justify-end gap-3 rounded-2xl border border-white/10 bg-[#0b0d12]/70 px-4 py-3 shrink-0">
+            <div className="sm:text-right">
+              <div className="text-2xl font-black tabular-nums leading-none text-white">
+                {rating.elo} <span className="text-xs font-bold text-zinc-400">Elo</span>
+              </div>
+              <div className="mt-1 text-xs font-semibold text-zinc-400">
+                Lvl {levelInfo.level} · {levelInfo.title} ·{' '}
+                <span className="text-emerald-400">{rating.wins}W</span>/
+                <span className="text-rose-400">{rating.losses}L</span>
+              </div>
+            </div>
+            <LevelBadge elo={rating.elo} size="md" />
+          </div>
         </div>
       </section>
 
-      {/* Three Action Modes */}
+      {/* Three Action Modes — consistent Russian copy */}
       <section className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-        {/* 1. Play Ranked */}
-        <div className="flex flex-col justify-between rounded-3xl border border-white/10 bg-[#12161f] p-6">
+        {/* 1. Ranked */}
+        <div className="flex flex-col justify-between rounded-3xl border border-white/10 bg-[#12161f] p-5 sm:p-6">
           <div>
             <div className="flex items-center justify-between">
               <span className="rounded-lg bg-[#ff5500]/15 px-2.5 py-1 text-xs font-black uppercase tracking-wider text-[#ff5500]">
-                Ranked 1v1
+                Рейтинг 1v1
               </span>
-              <span className="text-xs font-semibold text-zinc-500">±30 Elo база</span>
+              <button
+                type="button"
+                onClick={() => setRulesOpen(true)}
+                title="Как считается рейтинг Elo"
+                className="flex h-6 w-6 items-center justify-center rounded-full border border-white/12 text-xs font-bold text-zinc-400 hover:border-white/30 hover:text-white cursor-pointer"
+              >
+                ?
+              </button>
             </div>
             <h2 className="mt-3 text-xl font-black text-white">Рейтинговая дуэль</h2>
             <p className="mt-1.5 text-sm leading-relaxed text-zinc-400">
-              Матчмейкинг по Elo (окно ±100, расширяется на +50 каждые 5с). Отрыв по счёту усиливает
-              награду до ×1.40.
+              Матч 1v1 против живого соперника с пересчётом Elo и повышением уровня (1–10).
+              {lobbyStats.queue[mode] > 0 && !queue.inQueue && (
+                <span className="mt-1 block font-semibold text-emerald-300">
+                  Сейчас в поиске ({cfg.label}): {lobbyStats.queue[mode]}
+                </span>
+              )}
             </p>
           </div>
 
-          <div className="mt-6">
+          <div className="mt-5">
             {queue.inQueue ? (
               <div className="space-y-3 rounded-2xl border border-orange-500/35 bg-orange-500/10 p-4">
                 <div className="flex items-center justify-between text-xs font-bold text-orange-200">
                   <span className="flex items-center gap-2">
                     <span className="h-2.5 w-2.5 rounded-full bg-[#ff5500] animate-ping" />
-                    Поиск соперника ({MODE_CONFIG[queue.mode ?? mode].label})...
+                    Поиск соперника...
                   </span>
-                  <span className="font-mono">{Math.floor(queue.waitingMs / 1000)}s</span>
+                  <span className="font-mono">{waitingSec}с</span>
                 </div>
                 <div className="flex justify-between text-[11px] text-zinc-300">
-                  <span>Окно Elo: ±{queue.window}</span>
+                  <span>Режим: {MODE_CONFIG[queue.mode ?? mode].label}</span>
                   <span>В очереди: {queue.playersInQueue}</span>
                 </div>
+
+                {showQueueFallback && (
+                  <div className="rounded-xl border border-white/10 bg-black/35 p-3 space-y-2">
+                    <p className="text-[11px] text-zinc-300">
+                      Пока мало игроков в поиске — можно размяться с ботом или позвать друга:
+                    </p>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          leaveQueue();
+                          startBot(botLevel, mode);
+                        }}
+                        className="rounded-lg bg-sky-500/25 px-2.5 py-1.5 text-[11px] font-bold text-sky-100 hover:bg-sky-500/35 cursor-pointer"
+                      >
+                        Размяться с ботом
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          leaveQueue();
+                          setRoomModalOpen(true);
+                        }}
+                        className="rounded-lg bg-emerald-500/25 px-2.5 py-1.5 text-[11px] font-bold text-emerald-100 hover:bg-emerald-500/35 cursor-pointer"
+                      >
+                        Позвать друга
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 <button
                   type="button"
                   onClick={leaveQueue}
@@ -253,37 +319,39 @@ export default function LobbyPage() {
                 onClick={() => joinQueue(mode)}
                 className="w-full rounded-2xl bg-gradient-to-r from-[#ff5500] to-[#ff7b00] px-5 py-4 text-sm font-black uppercase tracking-wider text-white shadow-lg shadow-orange-600/30 hover:brightness-110 disabled:opacity-40 transition-all cursor-pointer"
               >
-                Play Ranked ({MODE_CONFIG[mode].label})
+                Рейтинговый матч
               </button>
             )}
           </div>
         </div>
 
         {/* 2. Train vs Bot */}
-        <div className="flex flex-col justify-between rounded-3xl border border-white/10 bg-[#12161f] p-6">
+        <div className="flex flex-col justify-between rounded-3xl border border-white/10 bg-[#12161f] p-5 sm:p-6">
           <div>
             <div className="flex items-center justify-between">
               <span className="rounded-lg bg-sky-500/15 px-2.5 py-1 text-xs font-black uppercase tracking-wider text-sky-300">
-                Train vs Bot
+                Тренировка
               </span>
-              <span className="text-xs font-semibold text-zinc-500">На Elo не влияет</span>
+              <span className="text-xs font-semibold text-zinc-500">Без влияния на Elo</span>
             </div>
-            <h2 className="mt-3 text-xl font-black text-white">Тренировка с ботом</h2>
+            <h2 className="mt-3 text-xl font-black text-white">Игра против бота</h2>
 
             <div className="mt-4 rounded-2xl border border-white/8 bg-[#0b0d12] p-3.5">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5 min-w-0">
                   <LevelBadge elo={botTargetElo} size="sm" showProgress={false} />
-                  <div>
-                    <div className="text-sm font-black text-white">
-                      Level {botLevel} · {botMeta.name}
+                  <div className="min-w-0">
+                    <div className="truncate text-sm font-black text-white">
+                      Ур. {botLevel} · {botMeta.name}
                     </div>
                     <div className="text-[11px] text-zinc-400">
                       {botMeta.vocab} · {botMeta.wpm}
                     </div>
                   </div>
                 </div>
-                <span className="font-mono text-xs font-bold text-zinc-400">~{botTargetElo}</span>
+                <span className="shrink-0 font-mono text-xs font-bold text-zinc-400">
+                  ~{botTargetElo}
+                </span>
               </div>
 
               <div className="mt-3.5">
@@ -312,40 +380,35 @@ export default function LobbyPage() {
               onClick={() => startBot(botLevel, mode)}
               className="w-full rounded-2xl border border-sky-400/40 bg-sky-500/15 px-5 py-4 text-sm font-black uppercase tracking-wider text-sky-100 hover:bg-sky-500/25 disabled:opacity-40 transition-all cursor-pointer"
             >
-              Играть против Bot Lvl {botLevel}
+              Играть против бота (Ур. {botLevel})
             </button>
           </div>
         </div>
 
         {/* 3. Play with Friend */}
-        <div className="flex flex-col justify-between rounded-3xl border border-white/10 bg-[#12161f] p-6">
+        <div className="flex flex-col justify-between rounded-3xl border border-white/10 bg-[#12161f] p-5 sm:p-6">
           <div>
             <div className="flex items-center justify-between">
               <span className="rounded-lg bg-emerald-500/15 px-2.5 py-1 text-xs font-black uppercase tracking-wider text-emerald-300">
-                Private Room
+                Приватный матч
               </span>
-              <span className="text-xs font-semibold text-zinc-500">Инвайт-ссылка</span>
+              <span className="text-xs font-semibold text-zinc-500">По ссылке</span>
             </div>
             <h2 className="mt-3 text-xl font-black text-white">Играть с другом</h2>
             <p className="mt-1.5 text-sm leading-relaxed text-zinc-400">
-              Создайте приватную комнату с кастомным таймером, количеством HP и стартовой длиной
-              слова, или войдите по коду приглашения.
+              Создайте комнату с кастомным таймером, HP, стартовой длиной и словарём — или войдите
+              по коду приглашения.
             </p>
-            {hostedRoom && (
-              <div className="mt-3 rounded-xl border border-orange-500/30 bg-orange-500/10 px-3 py-2 text-xs text-orange-200">
-                Активная комната: <strong className="font-mono">{hostedRoom.code}</strong> — ждём друга
-              </div>
-            )}
           </div>
 
-          <div className="mt-6">
+          <div className="mt-5">
             <button
               type="button"
               disabled={!connected || Boolean(activeMatch)}
               onClick={() => setRoomModalOpen(true)}
               className="w-full rounded-2xl border border-emerald-400/35 bg-emerald-500/15 px-5 py-4 text-sm font-black uppercase tracking-wider text-emerald-100 hover:bg-emerald-500/25 disabled:opacity-40 transition-all cursor-pointer"
             >
-              {hostedRoom ? `Открыть комнату (${hostedRoom.code})` : 'Play with Friend'}
+              {hostedRoom ? `Комната (${hostedRoom.code})` : 'Играть с другом'}
             </button>
           </div>
         </div>
@@ -353,26 +416,20 @@ export default function LobbyPage() {
 
       {/* Bottom Widgets: Top-5 Today + Last 3 Matches */}
       <section className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        {/* Top-5 Today */}
-        <div className="rounded-3xl border border-white/10 bg-[#12161f] p-6">
-          <div className="flex items-center justify-between">
+        <div className="rounded-3xl border border-white/10 bg-[#12161f] p-5 sm:p-6">
+          <div className="flex items-center justify-between gap-2">
             <div>
-              <h2 className="text-base font-black text-white">
-                Топ-5 игроков дня ({MODE_CONFIG[mode].label})
-              </h2>
+              <h2 className="text-base font-black text-white">Топ-5 игроков дня ({cfg.label})</h2>
               <p className="text-xs text-zinc-500">Наибольший прирост Elo за сегодня</p>
             </div>
-            <Link
-              href="/leaderboard"
-              className="text-xs font-bold text-[#ff5500] hover:underline"
-            >
-              Весь лидерборд →
+            <Link href="/leaderboard" className="shrink-0 text-xs font-bold text-[#ff5500] hover:underline">
+              Лидерборд →
             </Link>
           </div>
 
           {topToday.length === 0 ? (
             <div className="mt-4 rounded-2xl border border-dashed border-white/10 p-6 text-center text-xs text-zinc-500">
-              Сегодня ещё не сыграно рейтинговых матчей в {MODE_CONFIG[mode].label}. Станьте первым!
+              Сегодня ещё не сыграно рейтинговых матчей в {cfg.label}. Станьте первым!
             </div>
           ) : (
             <div className="mt-4 space-y-2">
@@ -380,16 +437,16 @@ export default function LobbyPage() {
                 <Link
                   key={p.userId}
                   href={`/profile/${p.userId}`}
-                  className="flex items-center justify-between gap-3 rounded-2xl border border-white/6 bg-[#0b0d12] px-4 py-2.5 hover:border-white/15 transition-colors"
+                  className="flex items-center justify-between gap-3 rounded-2xl border border-white/6 bg-[#0b0d12] px-3.5 py-2.5 hover:border-white/15 transition-colors"
                 >
-                  <div className="flex items-center gap-3 min-w-0">
+                  <div className="flex items-center gap-2.5 min-w-0">
                     <span className="w-5 text-center font-mono text-xs font-black text-zinc-500">
                       #{p.rank}
                     </span>
                     <LevelBadge elo={p.elo} size="sm" showProgress={false} />
                     <span className="truncate text-sm font-bold text-white">{p.username}</span>
                   </div>
-                  <div className="flex items-center gap-3 shrink-0">
+                  <div className="flex items-center gap-2.5 shrink-0">
                     <span className="font-mono text-xs font-semibold text-zinc-400">
                       {p.elo} Elo
                     </span>
@@ -411,21 +468,20 @@ export default function LobbyPage() {
           )}
         </div>
 
-        {/* Recent 3 Matches */}
-        <div className="rounded-3xl border border-white/10 bg-[#12161f] p-6">
-          <div className="flex items-center justify-between">
+        <div className="rounded-3xl border border-white/10 bg-[#12161f] p-5 sm:p-6">
+          <div className="flex items-center justify-between gap-2">
             <div>
               <h2 className="text-base font-black text-white">Последние 3 матча</h2>
               <p className="text-xs text-zinc-500">История ваших недавних дуэлей</p>
             </div>
-            <Link href="/profile" className="text-xs font-bold text-[#ff5500] hover:underline">
+            <Link href="/profile" className="shrink-0 text-xs font-bold text-[#ff5500] hover:underline">
               Вся история →
             </Link>
           </div>
 
           {recentMatches.length === 0 ? (
             <div className="mt-4 rounded-2xl border border-dashed border-white/10 p-6 text-center text-xs text-zinc-500">
-              Вы ещё не сыграли ни одного матча. Запустите тренировку с ботом или Ranked 1v1!
+              Вы ещё не сыграли ни одного матча. Запустите тренировку с ботом или рейтинговый матч!
             </div>
           ) : (
             <div className="mt-4 space-y-2">
@@ -435,15 +491,17 @@ export default function LobbyPage() {
                 const opp = isP1 ? m.players.p2 : m.players.p1;
                 const myScore = isP1 ? m.scoreP1 : m.scoreP2;
                 const oppScore = isP1 ? m.scoreP2 : m.scoreP1;
+                const myHp = isP1 ? m.hpP1 : m.hpP2;
+                const oppHp = isP1 ? m.hpP2 : m.hpP1;
                 const delta = isP1 ? m.eloDeltaP1 : m.eloDeltaP2;
 
                 return (
                   <Link
                     key={m.id}
                     href="/profile"
-                    className="flex items-center justify-between gap-3 rounded-2xl border border-white/6 bg-[#0b0d12] px-4 py-2.5 hover:border-white/15 transition-colors"
+                    className="flex items-center justify-between gap-3 rounded-2xl border border-white/6 bg-[#0b0d12] px-3.5 py-2.5 hover:border-white/15 transition-colors"
                   >
-                    <div className="flex items-center gap-3 min-w-0">
+                    <div className="flex items-center gap-2.5 min-w-0">
                       <span
                         className={`w-11 shrink-0 rounded-lg py-1 text-center text-[11px] font-black uppercase ${
                           won
@@ -455,14 +513,22 @@ export default function LobbyPage() {
                       </span>
                       <div className="min-w-0">
                         <div className="truncate text-sm font-bold text-white">vs {opp.username}</div>
-                        <div className="text-[11px] text-zinc-500">
-                          {MODE_CONFIG[m.mode].label} ·{' '}
-                          {m.kind === 'ranked' ? 'Ranked' : m.kind === 'bot' ? `Bot Lvl ${m.botLevel}` : 'Private'}
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-500">
+                          <span>{MODE_CONFIG[m.mode].label}</span>
+                          <span>·</span>
+                          <span className={m.reason === 'hp' ? 'text-rose-300 font-semibold' : ''}>
+                            {REASON_TAG[m.reason]}
+                          </span>
+                          {m.reason === 'hp' && (
+                            <span className="text-rose-400/90">
+                              (♥{myHp}:{oppHp})
+                            </span>
+                          )}
                         </div>
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-3 shrink-0">
+                    <div className="flex items-center gap-2.5 shrink-0">
                       <span className="font-mono text-sm font-black text-white">
                         {myScore}:{oppScore}
                       </span>
@@ -487,6 +553,7 @@ export default function LobbyPage() {
       {roomModalOpen && (
         <PrivateRoomModal mode={mode} onClose={() => setRoomModalOpen(false)} />
       )}
+      {rulesOpen && <HowToPlayModal onClose={() => setRulesOpen(false)} />}
     </div>
   );
 }
